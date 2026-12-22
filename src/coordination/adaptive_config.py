@@ -22,6 +22,8 @@ import json
 import hashlib
 import os
 
+from src.core.constants import DEFAULT_LLM_MODEL
+
 logger = logging.getLogger(__name__)
 
 
@@ -121,7 +123,7 @@ class AdaptiveWeights:
         self.persona_retrieval_k = 5 + int(15 * chars.identity_score)  # 5-20
 
         # 时间查询需要更多情景记忆
-        self.episodic_retrieval_k = 5 + int(15 * chars.temporal_score)  # 5-20
+        self.episodic_retrieval_k = 10 + int(10 * chars.temporal_score)  # 10-20
 
         # 5. 事实性查询偏向语义记忆
         self.semantic_weight = 0.6 + 0.4 * chars.factual_score
@@ -231,7 +233,6 @@ Return ONLY valid JSON: {{"temporal": 0.X, "identity": 0.X, "preference": 0.X, "
         self.current_weights = AdaptiveWeights()
         self._query_history = []
         self._cache: Dict[str, QueryCharacteristics] = {}
-        self._llm_client = None
         self._use_llm = True  # 是否使用LLM分类
 
     def _get_cache_key(self, query: str) -> str:
@@ -248,28 +249,26 @@ Return ONLY valid JSON: {{"temporal": 0.X, "identity": 0.X, "preference": 0.X, "
             QueryCharacteristics if successful, None if failed
         """
         try:
-            # 延迟导入避免循环依赖
-            if self._llm_client is None:
-                try:
-                    import openai
-                    from dotenv import load_dotenv
-                    load_dotenv()
-                    api_key = os.getenv('OPENAI_API_KEY')
-                    if api_key:
-                        self._llm_client = openai.AsyncOpenAI(api_key=api_key)
-                    else:
-                        logger.warning("OPENAI_API_KEY not found, using regex fallback")
-                        self._use_llm = False
-                        return None
-                except ImportError:
-                    logger.warning("openai not installed, using regex fallback")
-                    self._use_llm = False
-                    return None
+            # Route through the shared scope-aware manager so this
+            # classifier inherits the per-scope LLM config (Phase 7.4).
+            # Previously held a standalone _llm_client cached on the
+            # instance — that cache was not scope-aware and bypassed
+            # the cost-meter accounting once Phase 7.4 landed.
+            from src.services.shared_openai_client import (
+                shared_client_manager,
+            )
+            if not os.getenv("OPENAI_API_KEY"):
+                logger.warning(
+                    "OPENAI_API_KEY not found, using regex fallback",
+                )
+                self._use_llm = False
+                return None
+            llm_client = await shared_client_manager.get_chat_client()
 
             # 调用LLM分类
             prompt = self.CLASSIFICATION_PROMPT.format(query=query[:200])
-            response = await self._llm_client.chat.completions.create(
-                model="gpt-4o-mini",  # 快速便宜的模型
+            response = await llm_client.chat.completions.create(
+                model=DEFAULT_LLM_MODEL,  # 快速便宜的模型
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
                 max_tokens=100

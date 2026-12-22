@@ -374,36 +374,51 @@ class SoulState:
             self.recent_thoughts.pop(0)
 
     def add_thought(self, thought: str):
-        """Add a thought to the stream (thread-safe)"""
+        """Add a thought to the stream (thread-safe, sync)"""
         with self._sync_lock:
             self._add_thought_unsafe(thought)
 
+    async def async_add_thought(self, thought: str):
+        """Add a thought to the stream (async, for use in async contexts)"""
+        async with self._get_async_lock():
+            self._add_thought_unsafe(thought)
+
     def get_state(self) -> Dict[str, Any]:
-        """Get current state snapshot (thread-safe)"""
+        """Get current state snapshot (thread-safe, sync)"""
         with self._sync_lock:
-            return {
-                'emotion': self.current_emotion,
-                'intensity': self.emotion_intensity,
-                'active_thought': self.active_thought,
-                'weights': dict(self.semantic_weights),  # Copy to avoid race
-                'is_dreaming': self.dream_state,
-                'recent_thoughts': list(self.recent_thoughts),  # Copy to avoid race
-                'timestamp': self.last_update.isoformat(),
-                # 🔥 2025-12-19: 新增
-                'insights_count': len(self.insights),
-                'introspection_stats': dict(self._introspection_stats),
-                # 🔥 2025-12-19: 价值观/偏好
-                'user_profile_summary': {
-                    'identity': self.user_profile.identity_name,
-                    'preferences_count': len(self.user_profile.preferences),
-                    'goals_count': len(self.user_profile.short_term_goals) + len(self.user_profile.long_term_goals),
-                    'taboos_count': len(self.user_profile.taboos),
-                },
-                'system_profile_summary': {
-                    'identity': self.system_profile.identity_name,
-                    'style_constraints': self.system_profile.style_constraints,
-                },
-            }
+            return self._get_state_unsafe()
+
+    async def async_get_state(self) -> Dict[str, Any]:
+        """Get current state snapshot (async, for use in async contexts)"""
+        async with self._get_async_lock():
+            return self._get_state_unsafe()
+
+    def _get_state_unsafe(self) -> Dict[str, Any]:
+        """Get state dict without acquiring lock (must be called while holding lock)"""
+        return {
+            'emotion': self.current_emotion,
+            'intensity': self.emotion_intensity,
+            'active_thought': self.active_thought,
+            'weights': dict(self.semantic_weights),  # Copy to avoid race
+            'is_dreaming': self.dream_state,
+            'recent_thoughts': list(self.recent_thoughts),  # Copy to avoid race
+            'timestamp': self.last_update.isoformat(),
+            # 🔥 2025-12-19: 新增
+            'insights_count': len(self.insights),
+            'introspection_stats': dict(self._introspection_stats),
+            # 🔥 2025-12-19: 价值观/偏好
+            'user_profile_summary': {
+                'identity': self.user_profile.identity_name,
+                'preferences_count': len(self.user_profile.preferences),
+                'goals_count': (len(self.user_profile.short_term_goals)
+                                + len(self.user_profile.long_term_goals)),
+                'taboos_count': len(self.user_profile.taboos),
+            },
+            'system_profile_summary': {
+                'identity': self.system_profile.identity_name,
+                'style_constraints': self.system_profile.style_constraints,
+            },
+        }
 
     # ============================================================================
     # 🔥 2025-12-19: Insights & Introspection Methods (P0)
@@ -412,6 +427,58 @@ class SoulState:
     def set_insights_log_path(self, path: Path):
         """设置 insights 日志文件路径"""
         self._insights_log_path = path
+
+    def _record_insight_unsafe(
+        self,
+        trigger_type: str,
+        trigger_reason: str,
+        conclusion: str,
+        follow_up_actions: List[str] = None,
+        confidence: float = 0.5,
+        source_query: str = None,
+        related_memory_ids: List[str] = None
+    ) -> Insight:
+        """Core insight recording logic (must be called while holding lock)"""
+        self._insight_counter += 1
+        insight = Insight(
+            id=f"insight_{self._insight_counter}_{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            timestamp=datetime.now().isoformat(),
+            trigger_type=trigger_type,
+            trigger_reason=trigger_reason,
+            conclusion=conclusion,
+            follow_up_actions=follow_up_actions or [],
+            confidence=confidence,
+            source_query=source_query,
+            related_memory_ids=related_memory_ids,
+        )
+
+        self.insights.append(insight)
+
+        # 保持最近100个insights
+        if len(self.insights) > 100:
+            self.insights.pop(0)
+
+        # 写入日志文件
+        if self._insights_log_path:
+            try:
+                with open(self._insights_log_path, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(insight.to_dict(), ensure_ascii=False) + '\n')
+            except Exception as e:
+                logger.warning(f"Failed to write insight to log: {e}")
+
+        # 更新自省统计
+        if trigger_type == 'failure':
+            self._introspection_stats['total_failures'] += 1
+        elif trigger_type == 'conflict':
+            self._introspection_stats['conflicts_detected'] += 1
+        elif trigger_type == 'uncertainty' and confidence < 0.5:
+            self._introspection_stats['low_confidence_decisions'] += 1
+
+        # 添加到思考流
+        self._add_thought_unsafe(f"💡 Insight ({trigger_type}): {conclusion[:50]}...")
+
+        logger.info(f"📝 Recorded insight: {trigger_type} - {conclusion[:50]}...")
+        return insight
 
     def record_insight(
         self,
@@ -424,7 +491,7 @@ class SoulState:
         related_memory_ids: List[str] = None
     ) -> Insight:
         """
-        记录一个洞察/自省结果
+        记录一个洞察/自省结果 (sync, thread-safe)
 
         Args:
             trigger_type: 触发类型 ('reflection', 'uncertainty', 'conflict', 'learning', 'failure')
@@ -439,49 +506,46 @@ class SoulState:
             创建的 Insight 对象
         """
         with self._sync_lock:
-            self._insight_counter += 1
-            insight = Insight(
-                id=f"insight_{self._insight_counter}_{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                timestamp=datetime.now().isoformat(),
-                trigger_type=trigger_type,
-                trigger_reason=trigger_reason,
-                conclusion=conclusion,
-                follow_up_actions=follow_up_actions or [],
-                confidence=confidence,
-                source_query=source_query,
-                related_memory_ids=related_memory_ids,
+            return self._record_insight_unsafe(
+                trigger_type, trigger_reason, conclusion,
+                follow_up_actions, confidence, source_query,
+                related_memory_ids
             )
 
-            self.insights.append(insight)
+    async def async_record_insight(
+        self,
+        trigger_type: str,
+        trigger_reason: str,
+        conclusion: str,
+        follow_up_actions: List[str] = None,
+        confidence: float = 0.5,
+        source_query: str = None,
+        related_memory_ids: List[str] = None
+    ) -> Insight:
+        """
+        记录一个洞察/自省结果 (async, for use in async contexts)
 
-            # 保持最近100个insights
-            if len(self.insights) > 100:
-                self.insights.pop(0)
+        Args:
+            trigger_type: 触发类型 ('reflection', 'uncertainty', 'conflict', 'learning', 'failure')
+            trigger_reason: 触发原因
+            conclusion: 结论
+            follow_up_actions: 后续动作列表
+            confidence: 置信度
+            source_query: 源查询 (如果有)
+            related_memory_ids: 相关记忆ID列表
 
-            # 写入日志文件
-            if self._insights_log_path:
-                try:
-                    with open(self._insights_log_path, 'a', encoding='utf-8') as f:
-                        f.write(json.dumps(insight.to_dict(), ensure_ascii=False) + '\n')
-                except Exception as e:
-                    logger.warning(f"Failed to write insight to log: {e}")
-
-            # 更新自省统计
-            if trigger_type == 'failure':
-                self._introspection_stats['total_failures'] += 1
-            elif trigger_type == 'conflict':
-                self._introspection_stats['conflicts_detected'] += 1
-            elif trigger_type == 'uncertainty' and confidence < 0.5:
-                self._introspection_stats['low_confidence_decisions'] += 1
-
-            # 添加到思考流
-            self._add_thought_unsafe(f"💡 Insight ({trigger_type}): {conclusion[:50]}...")
-
-            logger.info(f"📝 Recorded insight: {trigger_type} - {conclusion[:50]}...")
-            return insight
+        Returns:
+            创建的 Insight 对象
+        """
+        async with self._get_async_lock():
+            return self._record_insight_unsafe(
+                trigger_type, trigger_reason, conclusion,
+                follow_up_actions, confidence, source_query,
+                related_memory_ids
+            )
 
     def record_failure(self, query: str, reason: str, follow_up: str = None):
-        """快捷方法: 记录失败"""
+        """快捷方法: 记录失败 (sync)"""
         return self.record_insight(
             trigger_type='failure',
             trigger_reason=f"Query failed: {query[:50]}",
@@ -491,13 +555,40 @@ class SoulState:
             source_query=query
         )
 
+    async def async_record_failure(self, query: str, reason: str, follow_up: str = None):
+        """快捷方法: 记录失败 (async)"""
+        return await self.async_record_insight(
+            trigger_type='failure',
+            trigger_reason=f"Query failed: {query[:50]}",
+            conclusion=reason,
+            follow_up_actions=[follow_up] if follow_up else ['Review query handling'],
+            confidence=0.3,
+            source_query=query
+        )
+
     def record_low_confidence(self, query: str, confidence: float, analysis: str):
-        """快捷方法: 记录低置信度决策"""
+        """快捷方法: 记录低置信度决策 (sync)"""
         return self.record_insight(
             trigger_type='uncertainty',
             trigger_reason=f"Low confidence ({confidence:.2f}) for: {query[:50]}",
             conclusion=analysis,
             follow_up_actions=['Consider gathering more information', 'May need user clarification'],
+            confidence=confidence,
+            source_query=query
+        )
+
+    async def async_record_low_confidence(
+        self, query: str, confidence: float, analysis: str
+    ):
+        """快捷方法: 记录低置信度决策 (async)"""
+        return await self.async_record_insight(
+            trigger_type='uncertainty',
+            trigger_reason=f"Low confidence ({confidence:.2f}) for: {query[:50]}",
+            conclusion=analysis,
+            follow_up_actions=[
+                'Consider gathering more information',
+                'May need user clarification'
+            ],
             confidence=confidence,
             source_query=query
         )
@@ -514,58 +605,92 @@ class SoulState:
         )
 
     def get_recent_insights(self, count: int = 10, trigger_type: str = None) -> List[Dict]:
-        """获取最近的洞察记录"""
+        """获取最近的洞察记录 (sync)"""
         with self._sync_lock:
-            insights = self.insights
-            if trigger_type:
-                insights = [i for i in insights if i.trigger_type == trigger_type]
-            return [i.to_dict() for i in insights[-count:]]
+            return self._get_recent_insights_unsafe(count, trigger_type)
+
+    async def async_get_recent_insights(
+        self, count: int = 10, trigger_type: str = None
+    ) -> List[Dict]:
+        """获取最近的洞察记录 (async)"""
+        async with self._get_async_lock():
+            return self._get_recent_insights_unsafe(count, trigger_type)
+
+    def _get_recent_insights_unsafe(
+        self, count: int = 10, trigger_type: str = None
+    ) -> List[Dict]:
+        """Core recent insights logic (must be called while holding lock)"""
+        insights = self.insights
+        if trigger_type:
+            insights = [i for i in insights if i.trigger_type == trigger_type]
+        return [i.to_dict() for i in insights[-count:]]
 
     def generate_introspection_summary(self) -> Dict[str, Any]:
         """
-        生成自省摘要 - 汇总最近的失败/低置信度/冲突
+        生成自省摘要 - 汇总最近的失败/低置信度/冲突 (sync)
 
         Returns:
             包含自省摘要的字典
         """
         with self._sync_lock:
-            now = datetime.now()
-            self._introspection_stats['last_introspection'] = now.isoformat()
+            return self._generate_introspection_summary_unsafe()
 
-            # 统计各类型insights
-            type_counts = {}
-            for insight in self.insights:
-                type_counts[insight.trigger_type] = type_counts.get(insight.trigger_type, 0) + 1
+    async def async_generate_introspection_summary(self) -> Dict[str, Any]:
+        """
+        生成自省摘要 - 汇总最近的失败/低置信度/冲突 (async)
 
-            # 提取常见问题
-            recent_failures = [i for i in self.insights[-20:] if i.trigger_type == 'failure']
-            recent_conflicts = [i for i in self.insights[-20:] if i.trigger_type == 'conflict']
-            low_confidence = [i for i in self.insights[-20:] if i.trigger_type == 'uncertainty']
+        Returns:
+            包含自省摘要的字典
+        """
+        async with self._get_async_lock():
+            return self._generate_introspection_summary_unsafe()
 
-            summary = {
-                'timestamp': now.isoformat(),
-                'total_insights': len(self.insights),
-                'type_distribution': type_counts,
-                'recent_failure_count': len(recent_failures),
-                'recent_conflict_count': len(recent_conflicts),
-                'recent_low_confidence_count': len(low_confidence),
-                'accumulated_stats': dict(self._introspection_stats),
-                'top_concerns': [],
-            }
+    def _generate_introspection_summary_unsafe(self) -> Dict[str, Any]:
+        """Core introspection summary logic (must be called while holding lock)"""
+        now = datetime.now()
+        self._introspection_stats['last_introspection'] = now.isoformat()
 
-            # 生成关注点
-            if len(recent_failures) > 3:
-                summary['top_concerns'].append(f"High failure rate: {len(recent_failures)} recent failures")
-            if len(recent_conflicts) > 2:
-                summary['top_concerns'].append(f"Memory conflicts detected: {len(recent_conflicts)} conflicts")
-            if len(low_confidence) > 5:
-                summary['top_concerns'].append(f"Decision uncertainty: {len(low_confidence)} low-confidence decisions")
+        # 统计各类型insights
+        type_counts = {}
+        for insight in self.insights:
+            type_counts[insight.trigger_type] = type_counts.get(insight.trigger_type, 0) + 1
 
-            # 添加到思考流
-            concern_text = "; ".join(summary['top_concerns']) if summary['top_concerns'] else "No major concerns"
-            self._add_thought_unsafe(f"🔍 Introspection: {concern_text}")
+        # 提取常见问题
+        recent_failures = [i for i in self.insights[-20:] if i.trigger_type == 'failure']
+        recent_conflicts = [i for i in self.insights[-20:] if i.trigger_type == 'conflict']
+        low_confidence = [i for i in self.insights[-20:] if i.trigger_type == 'uncertainty']
 
-            return summary
+        summary = {
+            'timestamp': now.isoformat(),
+            'total_insights': len(self.insights),
+            'type_distribution': type_counts,
+            'recent_failure_count': len(recent_failures),
+            'recent_conflict_count': len(recent_conflicts),
+            'recent_low_confidence_count': len(low_confidence),
+            'accumulated_stats': dict(self._introspection_stats),
+            'top_concerns': [],
+        }
+
+        # 生成关注点
+        if len(recent_failures) > 3:
+            summary['top_concerns'].append(
+                f"High failure rate: {len(recent_failures)} recent failures"
+            )
+        if len(recent_conflicts) > 2:
+            summary['top_concerns'].append(
+                f"Memory conflicts detected: {len(recent_conflicts)} conflicts"
+            )
+        if len(low_confidence) > 5:
+            summary['top_concerns'].append(
+                f"Decision uncertainty: {len(low_confidence)} low-confidence decisions"
+            )
+
+        # 添加到思考流
+        concern_text = ("; ".join(summary['top_concerns'])
+                        if summary['top_concerns'] else "No major concerns")
+        self._add_thought_unsafe(f"🔍 Introspection: {concern_text}")
+
+        return summary
 
     def clear_insights(self):
         """清空洞察记录 (用于测试或新周期)"""
@@ -837,6 +962,76 @@ class SoulState:
             )
             self._add_thought_unsafe("User profile cleared")
             self._persist_value_profiles()
+
+    # ----- Phase 6.5e.1: scope-aware identity path rebind --------------- #
+
+    def rebind_identity_paths(
+        self,
+        *,
+        insights_log_path: Path,
+        value_profiles_path: Path,
+        legacy_value_profile_paths=None,
+    ) -> None:
+        """Phase 6.5e.1: retarget SoulState's identity paths and
+        reload value_profiles from the new location.
+
+        SoulState is a process-wide singleton, so a scope switch
+        must clear in-memory user_profile / system_profile /
+        insights cache before pointing at the new path —
+        otherwise prior-scope identity data leaks into the new
+        scope on the very first request.
+
+        ``legacy_value_profile_paths`` is consulted only when
+        the new ``value_profiles_path`` does not yet exist. The
+        insights log has no legacy read fallback because it is
+        append-only and merging logs across scope boots would
+        re-emit prior-scope insights into the wrong scope.
+        """
+        legacy = [Path(p) for p in (legacy_value_profile_paths or [])]
+        with self._sync_lock:
+            # 1. Drop in-memory identity state.
+            self.user_profile = ValueProfile(
+                identity_name=None,
+                identity_description="Current user",
+            )
+            self.system_profile = ValueProfile(
+                identity_name='BMAM',
+                identity_description='Brain-inspired multi-agent memory system',
+            )
+            # 2. Clear insights / introspection cache (mirrors
+            # the existing clear_insights() body, sans persist).
+            self.insights.clear()
+            if hasattr(self, 'introspection_stats') and isinstance(
+                self.introspection_stats, dict
+            ):
+                self.introspection_stats.update({
+                    'total_decisions': 0,
+                    'total_failures': 0,
+                    'low_confidence_decisions': 0,
+                    'conflicts_detected': 0,
+                    'last_introspection': None,
+                })
+            # 3. Rebind paths.
+            self._insights_log_path = Path(insights_log_path)
+            self._value_profiles_path = Path(value_profiles_path)
+            # Make sure parent dirs exist so the next write/append
+            # doesn't fail.
+            self._insights_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._value_profiles_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 4. Reload value_profiles: try the new path first, then
+        # any legacy paths. Acquires the lock internally.
+        if self._value_profiles_path.exists():
+            self.load_value_profiles(self._value_profiles_path)
+        else:
+            for legacy_path in legacy:
+                if legacy_path.exists():
+                    self.load_value_profiles(legacy_path)
+                    # Persist into the new location so the next
+                    # boot finds the data without revisiting legacy.
+                    with self._sync_lock:
+                        self._persist_value_profiles()
+                    break
 
     # ============================================================================
     # P2: Cognitive Load & Emotion Regulation Integration

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bmam"
-version = "1.0.0"
+version = "2.0.0"
 description = "Brain-inspired Multi-Agent Memory Framework - A neuroscience-inspired cognitive architecture with 12 specialized agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -40,6 +40,7 @@ dependencies = [
     "scikit-learn>=1.3.0",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0",
+    "websockets>=12.0",
 ]
 
 [project.optional-dependencies]
@@ -68,11 +69,10 @@ include = ["src*"]
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.yaml", "*.yml"]
 
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
-python_files = ["test_*.py"]
-python_functions = ["test_*"]
+# pytest 配置的唯一真相源是 pytest.ini。
+# 此处原有一份 [tool.pytest.ini_options] 副本，但 pytest 在 pytest.ini
+# 存在时会整块忽略它（"WARNING: ignoring pytest config in pyproject.toml"），
+# 两份配置只会造成误导 —— 改这里不会有任何效果。已移除。
 
 [tool.black]
 line-length = 100

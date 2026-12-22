@@ -7,7 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.0.0] - 2026-12-23
+
+BMAM 2.0 turns the research framework of 1.0 into a memory service that can run continuously and serve several
+memory owners. It is published on the `bmam-2.0` branch; `main` stays at the version that accompanies the paper.
+The benchmark figures in the README were measured with 1.0 and have not been re-measured with 2.0.
+
+### Added
+- **Scopes**: every memory owner has their own stores, indexes and state files; `BMAM_API_KEY_SCOPES` binds keys to
+  scopes, and a `CoordinatorPool` keeps several scopes in memory at once.
+- **Event log and trace**: memory events with replay, and a retrieval trace.
+- **Accounts, quota and cost**: sign-up/login with JWT, per-scope LLM configuration, rate limits, daily quota and
+  token/cost accounting.
+- **Brain-loop retrieval** (opt-in, `BMAM_BRAIN_LOOP=circuit`): parallel proposal channels, evidence accumulation and
+  conflict monitoring; recall itself makes no LLM call.
+- **Deferred write path** (`BMAM_DEFER_WRITE_LLM`): consolidation, compression and shaping are queued on write and
+  replayed offline in bounded calls. An item leaves the queue only once replayed; one that keeps failing is set aside.
+- **StoryArc v2** (`BMAM_STORY_ARC=v2`): events filed under when they happen and threaded into arcs.
+- **Plastic persona**: traits shaped only by consolidated interaction evidence and the agent's own experiences.
+- **Multimodal memories**: pictures stored per scope, embedded with their words, usable as the query.
+- **Hard delete** with a cascade over all stores, and per-scope export/restore archives.
+- React chat UI, Docker files and a Python client (`sdk/`).
+
+### Changed
+- Embedding model and dimension come from `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION`.
+- The embedding cache appends instead of rewriting one large file.
+- The continuous learning cycle runs off the event loop, so it no longer blocks requests.
+- The test suites in `tests/bmam2` and `tests/api` run without an API key: embeddings are then computed locally.
+
+### Fixed
+- Stopping a coordinator ends its background loops; before, each pool eviction leaked the whole scope.
+- Learning-history lists are capped.
+- Theory-of-Mind state no longer crosses scopes.
+- Timestamps with a timezone no longer fail the write path.
+- Different events in the same hour are no longer treated as a conflict.
+
+### Removed
+- The legacy voice/anime UI (Live2D pages, old WebSocket backend) and its guides.
+
+---
+
+## Before 2.0 (unreleased changes to 1.0)
 
 ### Added
 - Regression tests for KG compatibility layer (`tests/test_kg_compatibility.py`)

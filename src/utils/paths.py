@@ -17,6 +17,8 @@ from pathlib import Path
 import os
 import logging
 
+from src.core.constants import DEFAULT_LLM_MODEL
+
 
 class BMAMPaths:
     """
@@ -598,7 +600,7 @@ class ExperimentConfigSnapshot:
             # Environment configuration
             'environment': {
                 'OPENAI_API_KEY': '***' if os.getenv('OPENAI_API_KEY') else None,
-                'DEFAULT_MODEL': os.getenv('DEFAULT_MODEL', 'gpt-4o-mini'),
+                'DEFAULT_MODEL': os.getenv('DEFAULT_MODEL', DEFAULT_LLM_MODEL),
                 'EMBEDDING_MODEL': os.getenv('EMBEDDING_MODEL', 'text-embedding-3-small'),
                 'TEMPERATURE': float(os.getenv('TEMPERATURE', '0.7')),
                 'MAX_TOKENS': int(os.getenv('MAX_TOKENS', '1500')),

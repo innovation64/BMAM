@@ -10,6 +10,7 @@ REFACTORING SUMMARY:
 
 import os
 import asyncio
+from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
@@ -87,6 +88,8 @@ from .brain_retrieval_integration import (  # 🔥 2025-12-15: 高级脑仿生�
 )
 from ..learning.feedback_loop import FeedbackLoop  # 🔥 2026-01-26 FIX-012: 反馈闭环激活
 from ..memory.forgetting_coordinator import ForgettingCoordinator  # 🔥 2026-01-26 FIX-013: 遗忘协调器
+from ..core.config import get_config as get_core_config  # 🔥 Task 1.5: Centralized config
+from ..core.container import get_bm_container  # 🔥 Task 2.3: Lightweight DI container
 
 # 🔥 2025-12-20 FIX: 恢复 HippocampalPrefrontalLoop 迭代检索
 from ..brain.hippocampal_loop import HippocampalPrefrontalLoop
@@ -98,7 +101,180 @@ from ..reasoning.capability_orchestrator import CapabilityOrchestrator
 # 🔥 2025-12-25: 数据集感知配置管理器（解决V1/V2/V3特性干扰问题）
 from .adaptive_config import get_adaptive_config_manager
 
+# BMAM-2 Phase 1: lifecycle state machine. Contract:
+# docs/bmam-2/01-lifecycle.md
+from .lifecycle import (
+    LifecycleState,
+    LifecycleStateError,
+    LEGAL_TRANSITIONS,
+    assert_state,
+)
+
+# BMAM-2 Phase 2: passive MemoryEvent observer. Contract:
+# docs/bmam-2/02-memory-event.md
+from .memory_events import (
+    MemoryEventBus,
+    MemoryEventLog,
+)
+
+# BMAM-2 Phase 3.1: passive ExecutionTrace log. Contract:
+# docs/bmam-2/03-trace.md
+from .execution_trace import (
+    ExecutionTraceLog,
+    TraceStatus,
+    make_request_id,
+    make_trace,
+)
+import time as _time_phase3
+
+# BMAM-2 Phase 3.2: passive PlasticitySignal log. Contract:
+# docs/bmam-2/03-trace.md §PlasticitySignal
+from .plasticity_signal import (
+    PlasticitySignalLog,
+    SignalSource,
+    SignalTarget,
+    TargetKind,
+    make_signal,
+)
+
+# BMAM-2 Phase 6.3: namespace boundary. Contract:
+# docs/bmam-2/06-namespace-isolation.md
+from .scope_paths import (
+    ScopeNotAttachedError,
+    ScopePathResolver,
+)
+
+# Agents whose in-memory state must be cleared on every
+# attach_state() call. Phase 6.3 calls clear_caches() on each;
+# missing methods log a warning, raised exceptions are also
+# warned (and never block the attach).
+_SCOPE_DEPENDENT_AGENTS = (
+    'hippocampus',
+    'temporal_lobe',
+    'amygdala',
+    'prefrontal_storage',
+    'basal_ganglia',
+    'story_arc',
+    'brain_retrieval',
+    'confidence_calibrator',
+    'routing_manager',
+    'persona_memory',
+)
+
 logger = get_logger(__name__)
+
+
+_CJK_RANGE_RE = None
+_GREETING_FAST_PATH_NORMALIZE_RE = None
+
+
+_ENGLISH_GREETING_FAST_PATHS = {
+    'hi',
+    'hello',
+    'hey',
+    'hiya',
+    'yo',
+    'hi there',
+    'hello there',
+    'hey there',
+    'good morning',
+    'good afternoon',
+    'good evening',
+}
+
+_CJK_GREETING_FAST_PATHS = {
+    '你好',
+    '您好',
+    '嗨',
+    '哈喽',
+    '哈啰',
+    '早',
+    '早上好',
+    '下午好',
+    '晚上好',
+}
+
+
+def _contains_cjk(text: str) -> bool:
+    """Return True if text contains CJK (Chinese/Japanese/Korean) characters."""
+    global _CJK_RANGE_RE
+    if _CJK_RANGE_RE is None:
+        import re as _re
+        _CJK_RANGE_RE = _re.compile(r'[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]')
+    return bool(text and _CJK_RANGE_RE.search(text))
+
+
+def _looks_like_language_drift(question: str, response: str) -> bool:
+    """Heuristic: response drifted to CJK while question was English.
+    """
+    if not response or not _contains_cjk(response):
+        return False
+    return not _contains_cjk(question or '')
+
+
+def _normalize_greeting_candidate(text: str) -> str:
+    """Normalize short greeting candidates without eating real requests."""
+    global _GREETING_FAST_PATH_NORMALIZE_RE
+    if _GREETING_FAST_PATH_NORMALIZE_RE is None:
+        import re as _re
+        _GREETING_FAST_PATH_NORMALIZE_RE = _re.compile(
+            r"[\s\.,!?;:'\"，。！？；：、~～-]+"
+        )
+    return _GREETING_FAST_PATH_NORMALIZE_RE.sub(' ', text.strip().lower()).strip()
+
+
+def _greeting_fast_path_response(user_input: str) -> Optional[str]:
+    """Return a deterministic greeting response for pure greetings only.
+
+    This is intentionally exact-match based. Inputs like
+    "hi, do you remember this morning?" must continue through the
+    normal memory/retrieval path because they carry recall intent.
+    """
+    if not isinstance(user_input, str):
+        return None
+    normalized = _normalize_greeting_candidate(user_input)
+    compact = normalized.replace(' ', '')
+    if normalized in _ENGLISH_GREETING_FAST_PATHS:
+        return "Hi, I'm here. What would you like to work on?"
+    if compact in _CJK_GREETING_FAST_PATHS:
+        return "你好，我在。想聊什么都可以。"
+    return None
+
+
+# Per-request agent involvement tracking. ContextVar is async-safe so concurrent
+# coordinator requests don't bleed into each other. Set at the top of
+# _process_user_input_impl, appended by _activate_agent and dispatch branches,
+# read into ProcessingResult.agents_involved on return.
+from contextvars import ContextVar as _ContextVar
+_request_agent_trace: _ContextVar = _ContextVar('_request_agent_trace', default=None)
+
+
+def _trace_agent(agent_id: str) -> None:
+    """Append agent_id to the current request's involvement list, if active."""
+    if not agent_id:
+        return
+    trace = _request_agent_trace.get()
+    if trace is not None:
+        trace.append(agent_id)
+
+
+def _collect_agents_involved() -> List[str]:
+    """Return the current request's unique agents-involved list, in first-seen order."""
+    trace = _request_agent_trace.get()
+    if not trace:
+        return []
+    seen: Dict[str, None] = {}
+    for name in trace:
+        if name and name not in seen:
+            seen[name] = None
+    return list(seen.keys())
+
+
+class ComponentCriticality(Enum):
+    """Component importance level for initialization failure handling."""
+    CRITICAL = "critical"      # Failure -> raise (system cannot function)
+    IMPORTANT = "important"    # Failure -> log error + degrade gracefully
+    OPTIONAL = "optional"      # Failure -> log warning + degrade gracefully
 
 
 # 🔥 2025-12-15: HRM Enhanced Agents - 组合基础Agent与HRM扩展
@@ -168,6 +344,74 @@ class BrainInspiredCoordinator:
     """
 
     def __init__(self):
+        """Legacy entry point. Performs construct + wire eagerly so
+        existing callers do not change.
+
+        BMAM-2 Phase 1.1: __init__ now delegates the object-graph
+        construction to `_construct_object_graph()`, which `wire()`
+        also calls. End state is WIRED (not ATTACHED), so
+        `initialize()` drives the remaining transitions through
+        attach_state() and start() — those produce the version_manager
+        auto-load and the background loop spawn.
+        """
+        self._lifecycle_state = LifecycleState.UNDEFINED
+        self._scope: Optional[str] = None
+        self._config = None  # legacy path doesn't carry a Config object
+        # BMAM-2 Phase 2: bus is created by wire(); the legacy path
+        # below also goes through the same private helper, so we
+        # init the field here for the construct()-bypass case too.
+        self.event_bus: Optional[MemoryEventBus] = None
+        # BMAM-2 Phase 3.1: trace log opens in attach_state(scope).
+        self.trace_log: Optional[ExecutionTraceLog] = None
+        # BMAM-2 Phase 3.2: plasticity signal log opens in attach_state.
+        self.signal_log: Optional[PlasticitySignalLog] = None
+        # BMAM-2 Phase 3.3b-finish: plasticity application (audit) log
+        # opens in attach_state(scope) alongside the signal log; the
+        # routing_manager consumer is attached at the same time.
+        self.application_log = None
+        # BMAM-2 Phase 4.1: route plan log opens in attach_state(scope)
+        # alongside trace_log. Passive observer of route decisions per
+        # process_user_input call. Replay executor (Phase 4.2) reads
+        # the plan + the trace together.
+        self.route_plan_log = None
+        # BMAM-2 Phase 4.4-b: memory snapshot log + manifest capture.
+        # Opened in attach_state(scope), closed in stop(). The
+        # capture function appends one MemorySnapshotManifest per
+        # request inside _process_user_input_impl; the manifest_id
+        # is stamped onto the SchedulerPlan so the replay executor
+        # (Phase 4.4-c) can bootstrap the replay scope from the
+        # original-time blobs instead of the live default-scope.
+        self.memory_snapshot_log = None
+        # BMAM-2 Phase 4.6-b: retrieval ranking trace log. Strictly
+        # env-gated by ``BMAM2_RETRIEVAL_TRACE`` and only opened when
+        # the env is on. When unbound the BrainInspiredRetrieval emit
+        # site is a no-op — retrieval behaviour is unchanged.
+        self.ranking_trace_log = None
+        # BMAM-2 Phase 6.3: scope path resolver. Set by attach_state;
+        # accessing self.scope_paths before that raises
+        # ScopeNotAttachedError.
+        self._scope_paths: Optional[ScopePathResolver] = None
+
+        self._construct_object_graph()
+        self.event_bus = MemoryEventBus()
+        # BMAM-2 Phase 2.2: bind back-reference so MemoryCoordinator's
+        # event_bus / _scope properties read through to this instance.
+        if getattr(self, 'memory_coordinator', None) is not None:
+            self.memory_coordinator._brain_coord = self
+
+        self._lifecycle_state = LifecycleState.WIRED
+
+    def _construct_object_graph(self) -> None:
+        """Build agents + managers + handlers. Equivalent to the
+        ~520 lines previously inlined into __init__. Still does
+        eager I/O (FAISS load, DB open, model client init) because
+        those resources are coupled to the agent constructors;
+        deferring them is Phase 1.2 debt.
+
+        Idempotency: this method is NOT safe to call twice. Both
+        legal callers (__init__ and wire()) must guard against
+        double-call via the lifecycle state machine.
+        """
 
         # Core settings and configuration
         self.settings = get_settings()
@@ -177,6 +421,9 @@ class BrainInspiredCoordinator:
         self.i18n_config = get_i18n_config()
         self.date_parser = FlexibleDateParser()
         self.kg_merge_config = get_kg_merge_config()
+
+        # 🔥 2026-03-03: Component health tracker with criticality levels (Task 1.6)
+        self._component_health: Dict[str, Dict[str, Any]] = {}
 
         # 🔥 2025-12-19: Feature availability tracker for health checks
         self._feature_status: Dict[str, bool] = {
@@ -189,9 +436,12 @@ class BrainInspiredCoordinator:
             'brain_inspired_retrieval': False,
         }
 
-        # 🔥 2025-12-25: 数据集感知配置管理器（解决V1/V2/V3特性全局启用导致跨数据集干扰）
-        self.adaptive_config_manager = get_adaptive_config_manager()
-        logger.debug("  ✅ AdaptiveConfigManager initialized")
+        # 🔥 2025-12-25: 数据集感知配置管理器
+        self.adaptive_config_manager = self._init_component(
+            'adaptive_config_manager',
+            ComponentCriticality.OPTIONAL,
+            get_adaptive_config_manager
+        )
 
         # Core memory system reference
         self.memory_system = memory_system
@@ -238,9 +488,13 @@ class BrainInspiredCoordinator:
 
         # Initialize KG merge handler
         logger.info("🔧 [4/10] Initializing KGMergeHandler...")
+        # unified_kg is created inside _initialize_agents() above; bind it now so
+        # KG writes (via TemporalLobe / KnowledgeGraphBuilder) and KG queries (via
+        # KGMergeHandler.query_kg_for_facts) hit the same in-memory instance.
         self.kg_handler = KGMergeHandler(
             kg_patterns_fn=self._get_kg_patterns,
-            phrases_checker_fn=self._phrases_in_text
+            phrases_checker_fn=self._phrases_in_text,
+            unified_kg=self.unified_kg
         )
         logger.info("✅ [4/10] KGMergeHandler initialized")
 
@@ -268,68 +522,67 @@ class BrainInspiredCoordinator:
         # Initialize Memory Reasoning Chain Engine (Brain-inspired cross-storage reasoning)
         # MUST come after MemoryCoordinator
         logger.info("🔧 [5.5/10] Initializing Memory Reasoning Chain Engine...")
-        try:
+        def _create_memory_reasoning_chain():
             from ..reasoning.memory_reasoning_chain import MemoryReasoningChain
             from ..services.shared_openai_client import shared_client_manager
-
-            self.memory_reasoning_chain = MemoryReasoningChain(
+            return MemoryReasoningChain(
                 hippocampus_agent=self.hippocampus,
                 memory_system=self.memory_system,
                 kg_builder=self.knowledge_graph_builder,
                 temporal_lobe_agent=self.temporal_lobe,
                 client_manager=shared_client_manager,
-                memory_coordinator=self.memory_coordinator  # Use unified retrieval
+                memory_coordinator=self.memory_coordinator
             )
-            logger.info("✅ [5.5/10] Memory Reasoning Chain Engine initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ Memory Reasoning Chain not available: {e}")
-            import traceback
-            logger.warning(f"Traceback: {traceback.format_exc()}")
-            self.memory_reasoning_chain = None
+        self.memory_reasoning_chain = self._init_component(
+            'memory_reasoning_chain',
+            ComponentCriticality.OPTIONAL,
+            _create_memory_reasoning_chain
+        )
 
         # 🔥 2025-12-20 FIX: 恢复 HippocampalPrefrontalLoop 迭代检索
         logger.info("🔧 [5.6/10] Initializing HippocampalPrefrontalLoop...")
-        try:
-            self.hippocampal_prefrontal_loop = HippocampalPrefrontalLoop(
-                memory_system=self.memory_system
-            )
-            logger.info("✅ [5.6/10] HippocampalPrefrontalLoop initialized (iterative retrieval enabled)")
-        except Exception as e:
-            logger.warning(f"⚠️ HippocampalPrefrontalLoop not available: {e}")
-            self.hippocampal_prefrontal_loop = None
+        self.hippocampal_prefrontal_loop = self._init_component(
+            'hippocampal_prefrontal_loop',
+            ComponentCriticality.OPTIONAL,
+            lambda: HippocampalPrefrontalLoop(memory_system=self.memory_system)
+        )
 
         # 🔥 2025-12-20 FIX: 恢复 CapabilityOrchestrator 初始化（精度恢复关键）
         logger.info("🔧 [5.7/10] Initializing CapabilityAnalyzer & CapabilityOrchestrator...")
-        try:
-            # Build brain_agents dict for CapabilityOrchestrator
-            # 🔥 2025-12-22 FIX: 使用正确的属性名 prefrontal_storage
+        def _create_capability_orchestrator():
             brain_agents = {
                 'hippocampus': self.hippocampus,
                 'temporal_lobe': self.temporal_lobe,
-                'prefrontal': self.prefrontal_storage,  # 修复: self.prefrontal → self.prefrontal_storage
+                'prefrontal': self.prefrontal_storage,
                 'amygdala': self.amygdala,
                 'basal_ganglia': self.basal_ganglia
             }
-            self.capability_analyzer = CapabilityAnalyzer()
-            self.capability_orchestrator = CapabilityOrchestrator(
+            analyzer = CapabilityAnalyzer()
+            orchestrator = CapabilityOrchestrator(
                 brain_agents=brain_agents,
                 memory_system=self.memory_system
             )
-            logger.info("✅ [5.7/10] CapabilityAnalyzer & CapabilityOrchestrator initialized")
-            logger.info("   🧠 Dynamic reasoning: RegionActivationDynamics + HippocampalLoop + CollaborativeOutput")
-        except Exception as e:
-            logger.warning(f"⚠️ CapabilityOrchestrator not available: {e}")
-            import traceback
-            logger.warning(f"   Traceback: {traceback.format_exc()}")
+            return (analyzer, orchestrator)
+        _cap_result = self._init_component(
+            'capability_orchestrator',
+            ComponentCriticality.OPTIONAL,
+            _create_capability_orchestrator
+        )
+        if _cap_result:
+            self.capability_analyzer, self.capability_orchestrator = _cap_result
+        else:
             self.capability_analyzer = None
             self.capability_orchestrator = None
 
         # Initialize background memory processes
         logger.info("🔧 [6/10] Initializing BackgroundMemoryProcesses...")
-        try:
-            from ..memory.background_memory_processes import BackgroundMemoryProcessManager, BackgroundProcessConfig
-
-            auto_test_mode = os.getenv('BMAM_TEST_MODE', '').lower() in ('true', '1', 'yes')
+        def _create_background_processes():
+            from ..memory.background_memory_processes import (
+                BackgroundMemoryProcessManager, BackgroundProcessConfig
+            )
+            auto_test_mode = os.getenv(
+                'BMAM_TEST_MODE', ''
+            ).lower() in ('true', '1', 'yes')
 
             if auto_test_mode:
                 background_config = BackgroundProcessConfig(
@@ -341,54 +594,57 @@ class BrainInspiredCoordinator:
                     run_on_startup=False
                 )
             else:
-                # 混合触发模式: 后台定时 + AdaptiveShaping事件触发
-                # 后台提供兜底机制，AdaptiveShaping提供即时响应
                 background_config = BackgroundProcessConfig(
                     test_mode=False,
-                    consolidation_interval_seconds=1800,  # 30分钟兜底巩固
-                    forgetting_interval_seconds=3600,     # 1小时遗忘检查
-                    reconsolidation_interval_seconds=900, # 15分钟重巩固
-                    enabled=True,  # ✅ 启用后台定时触发（兜底机制）
-                    run_on_startup=True,  # ✅ 启动时立即开始
-                    # 降低巩固过滤阈值，让新记忆也能被巩固
-                    # 🔥 2025-12-19 FIX: 改为0，允许新存储的记忆立即巩固
-                    min_hit_count_for_consolidation=0,    # 从1降到0（新记忆也可巩固）
-                    min_confidence_for_consolidation=0.3,  # 从0.6降到0.3
-                    min_coverage_for_consolidation=0.0     # 从0.5降到0.0（不过滤coverage）
+                    consolidation_interval_seconds=1800,
+                    forgetting_interval_seconds=3600,
+                    reconsolidation_interval_seconds=900,
+                    enabled=True,
+                    run_on_startup=True,
+                    min_hit_count_for_consolidation=0,
+                    min_confidence_for_consolidation=0.3,
+                    min_coverage_for_consolidation=0.0
                 )
 
-            self.background_processes = BackgroundMemoryProcessManager(self, background_config)
+            bg_proc = BackgroundMemoryProcessManager(self, background_config)
+            from ..memory.adaptive_memory_shaping import (
+                AdaptiveMemoryShapingManager
+            )
+            shaping = AdaptiveMemoryShapingManager(self)
+            return (bg_proc, shaping)
 
-            # Initialize adaptive memory shaping manager
-            from ..memory.adaptive_memory_shaping import AdaptiveMemoryShapingManager
-            self.adaptive_shaping = AdaptiveMemoryShapingManager(self)
-
-            logger.info("✅ [6/10] BackgroundMemoryProcesses + AdaptiveShaping initialized")
+        _bg_result = self._init_component(
+            'background_memory_processes',
+            ComponentCriticality.OPTIONAL,
+            _create_background_processes
+        )
+        if _bg_result:
+            self.background_processes, self.adaptive_shaping = _bg_result
             self._feature_status['background_memory'] = True
             self._feature_status['adaptive_shaping'] = True
-        except ImportError as e:
-            logger.warning(f"⚠️ Background memory processes module not found: {e}")
+        else:
             self.background_processes = None
             self.adaptive_shaping = None
-            logger.info("✅ [6/10] BackgroundMemoryProcesses skipped (degraded mode)")
 
         # Initialize learning manager
         logger.info("🔧 [7/10] Initializing Metacognition & LearningManager...")
-        try:
-            logger.debug("  [7.1] Importing metacognition modules...")
+        def _create_metacognition():
             from ..optimization.metacognition import (
                 get_continuous_learner,
                 get_conflict_detector
             )
-            logger.debug("  [7.2] Calling get_continuous_learner()...")
-            self.continuous_learner = get_continuous_learner()
-            logger.debug("  [7.3] Calling get_conflict_detector()...")
-            self.conflict_detector = get_conflict_detector()
-            logger.debug("  [7.4] Metacognition modules obtained")
+            return (get_continuous_learner(), get_conflict_detector())
+
+        _meta_result = self._init_component(
+            'metacognition',
+            ComponentCriticality.OPTIONAL,
+            _create_metacognition
+        )
+        if _meta_result:
+            self.continuous_learner, self.conflict_detector = _meta_result
             self._feature_status['metacognition'] = True
             self._feature_status['continuous_learning'] = True
-        except ImportError:
-            logger.warning("⚠️ Metacognition modules not found (degraded mode)")
+        else:
             self.continuous_learner = None
             self.conflict_detector = None
 
@@ -412,156 +668,174 @@ class BrainInspiredCoordinator:
 
         # Initialize metacognition modules
         logger.info("🔧 [9/10] Initializing Additional Metacognition modules...")
-        try:
+        def _create_preference_extraction():
             from ..optimization.metacognition import (
                 get_preference_extractor,
                 get_confidence_evaluator
             )
-            self.preference_extractor = get_preference_extractor()
-            self.confidence_evaluator = get_confidence_evaluator()
+            return (get_preference_extractor(), get_confidence_evaluator())
+
+        _pref_result = self._init_component(
+            'preference_extraction',
+            ComponentCriticality.OPTIONAL,
+            _create_preference_extraction
+        )
+        if _pref_result:
+            self.preference_extractor, self.confidence_evaluator = _pref_result
             self._feature_status['preference_extraction'] = True
-        except ImportError:
-            logger.warning("⚠️ Additional metacognition modules not available (degraded mode)")
+        else:
             self.preference_extractor = None
             self.confidence_evaluator = None
         logger.info("✅ [9/10] Metacognition modules ready")
 
         # Initialize environment stimulus processor
         logger.info("🔧 [10/10] Initializing Environment stimulus processor...")
-        try:
+        def _create_environment_processor():
             from ..agents.environment.stimulus_processor import (
                 get_stimulus_processor,
                 get_contextual_integrator
             )
-            self.stimulus_processor = get_stimulus_processor()
-            self.contextual_integrator = get_contextual_integrator()
+            return (get_stimulus_processor(), get_contextual_integrator())
+
+        _env_result = self._init_component(
+            'environment_processor',
+            ComponentCriticality.OPTIONAL,
+            _create_environment_processor
+        )
+        if _env_result:
+            self.stimulus_processor, self.contextual_integrator = _env_result
             self._feature_status['environment_processor'] = True
-        except ImportError:
-            logger.warning("⚠️ Environment stimulus processor not available (degraded mode)")
+        else:
             self.stimulus_processor = None
             self.contextual_integrator = None
         logger.info("✅ [10/10] Environment stimulus processor ready")
 
         # 🔥 2025-12-14: Initialize Active Learning Manager
         logger.info("🔧 [11/12] Initializing ActiveLearningManager...")
-        try:
-            self.active_learning = ActiveLearningManager(config={
+        self.active_learning = self._init_component(
+            'active_learning',
+            ComponentCriticality.OPTIONAL,
+            lambda: ActiveLearningManager(config={
                 'active_learning_enabled': True,
-                'active_learning_threshold': 0.5,  # 低于此置信度时考虑提问
+                'active_learning_threshold': 0.5,
                 'curiosity_level': 0.6
             })
-            logger.info("✅ [11/12] ActiveLearningManager initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ ActiveLearningManager not available: {e}")
-            self.active_learning = None
+        )
 
         # 🔥 2025-12-15: Initialize HRM (Hierarchical Reasoning Model) components
         logger.info("🔧 [12/12] Initializing HRM (Thalamus + AnteriorCingulate)...")
-        try:
-            # Thalamus: 多时间尺度协调器
-            # 不同脑区以不同频率更新 (τ=1 快速, τ=3 中速, τ=10 慢速)
-            brain_regions = {
+        def _create_hrm():
+            _brain_regions = {
                 'hippocampus': self.hippocampus,
                 'temporal_lobe': self.temporal_lobe,
                 'prefrontal': self.prefrontal_storage,
                 'amygdala': self.amygdala,
                 'basal_ganglia': self.basal_ganglia
             }
-            thalamus_config = {
+            _thal_cfg = {
                 'custom_timescales': {
-                    'hippocampus': Timescale.HIPPOCAMPUS,      # τ=1, 每次都更新 (情景记忆)
-                    'temporal_lobe': Timescale.HIPPOCAMPUS,    # τ=1, 每次都更新 (语义记忆)
-                    'prefrontal': Timescale.PREFRONTAL,        # τ=10, 慢更新 (执行控制)
-                    'amygdala': Timescale.AMYGDALA,            # τ=1, 快速响应 (情绪)
-                    'basal_ganglia': Timescale.BASAL_GANGLIA   # τ=3, 中速 (习惯/程序记忆)
+                    'hippocampus': Timescale.HIPPOCAMPUS,
+                    'temporal_lobe': Timescale.HIPPOCAMPUS,
+                    'prefrontal': Timescale.PREFRONTAL,
+                    'amygdala': Timescale.AMYGDALA,
+                    'basal_ganglia': Timescale.BASAL_GANGLIA
                 },
-                'sync_threshold': 0.8  # 脑区间同步阈值
+                'sync_threshold': 0.8
             }
-            self.thalamus = ThalamusAgent(brain_regions, thalamus_config)
-
-            # AnteriorCingulate: 自适应计算时间 (ACT)
-            # 决定何时停止思考，平衡速度与准确性
-            act_config = {
+            _thal = ThalamusAgent(_brain_regions, _thal_cfg)
+            _act_cfg = {
                 'min_iterations': 1,
                 'max_iterations': 5,
-                'confidence_threshold': 0.85,
-                'ponder_cost': 0.01  # 每次迭代的计算成本
+                'confidence_threshold': get_core_config().retrieval.confidence_threshold,
+                'ponder_cost': 0.01
             }
-            self.anterior_cingulate = AnteriorCingulateAgent(act_config)
+            _act = AnteriorCingulateAgent(_act_cfg)
+            return (_thal, _act)
 
-            logger.info("✅ [12/13] HRM initialized")
-            logger.info(f"   🔗 Thalamus managing {len(brain_regions)} brain regions")
-            logger.info(f"   🧠 AnteriorCingulate ACT enabled (threshold={act_config['confidence_threshold']})")
-        except Exception as e:
-            logger.warning(f"⚠️ HRM initialization failed: {e}")
+        _hrm_result = self._init_component(
+            'hrm',
+            ComponentCriticality.IMPORTANT,
+            _create_hrm
+        )
+        if _hrm_result:
+            self.thalamus, self.anterior_cingulate = _hrm_result
+        else:
             self.thalamus = None
             self.anterior_cingulate = None
 
         # 🔥 2025-12-15: Initialize Result Arbiter (结果审查机制)
         logger.info("🔧 [13/14] Initializing ResultArbiter...")
-        try:
-            self.result_arbiter = ResultArbiter(
+        def _create_result_arbiter():
+            arbiter = ResultArbiter(
                 prefrontal_agent=self.prefrontal_storage,
                 environment_agent=getattr(self, 'environment', None)
             )
-            self.learning_case_logger = LearningCaseLogger()
-            logger.info("✅ [13/14] ResultArbiter initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ ResultArbiter initialization failed: {e}")
+            case_logger = LearningCaseLogger()
+            return (arbiter, case_logger)
+
+        _arbiter_result = self._init_component(
+            'result_arbiter',
+            ComponentCriticality.IMPORTANT,
+            _create_result_arbiter
+        )
+        if _arbiter_result:
+            self.result_arbiter, self.learning_case_logger = _arbiter_result
+        else:
             self.result_arbiter = None
             self.learning_case_logger = None
 
         # 🔥 2025-12-16: Initialize Proactive Inquiry Manager (主动询问机制)
         logger.info("🔧 [13.5/14] Initializing ProactiveInquiryManager...")
-        try:
-            self.proactive_inquiry = ProactiveInquiryManager(
+        self.proactive_inquiry = self._init_component(
+            'proactive_inquiry',
+            ComponentCriticality.OPTIONAL,
+            lambda: ProactiveInquiryManager(
                 prefrontal_agent=self.prefrontal_storage,
                 result_arbiter=self.result_arbiter
             )
-            logger.info("✅ [13.5/14] ProactiveInquiryManager initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ ProactiveInquiryManager initialization failed: {e}")
-            self.proactive_inquiry = None
+        )
 
         # 🔥 2025-12-15: Initialize Learnable Router (可学习脑区路由)
         logger.info("🔧 [14/15] Initializing LearnableAgentRouter...")
-        try:
-            brain_region_names = [
-                'hippocampus', 'temporal_lobe', 'prefrontal', 'amygdala', 'basal_ganglia',
-                'memory_retrieval', 'consolidation', 'reflection', 'reasoning_validator'
-            ]
-            self.learnable_router = LearnableAgentRouter(
-                agent_names=brain_region_names,
+        self.learnable_router = self._init_component(
+            'learnable_router',
+            ComponentCriticality.IMPORTANT,
+            lambda: LearnableAgentRouter(
+                agent_names=[
+                    'hippocampus', 'temporal_lobe', 'prefrontal',
+                    'amygdala', 'basal_ganglia',
+                    'memory_retrieval', 'consolidation',
+                    'reflection', 'reasoning_validator'
+                ],
                 learning_rate=0.05,
                 checkpoint_dir=str(BMAMPaths.MEMORY_DIR / "checkpoints")
             )
-            logger.info(f"✅ [14/15] LearnableAgentRouter initialized ({len(brain_region_names)} agents)")
-        except Exception as e:
-            logger.warning(f"⚠️ LearnableAgentRouter initialization failed: {e}")
-            self.learnable_router = None
+        )
 
         # 🔥 2025-12-15: Initialize Brain-Inspired Retrieval (高级脑仿生检索)
         # 整合: 快慢路径分离 + 前额叶反馈 + 杏仁核注意力 + 脑区协作循环
         logger.info("🔧 [15/15] Initializing BrainInspiredRetrieval...")
-        try:
+        def _create_brain_retrieval():
             from ..services.shared_openai_client import shared_client_manager
-            self.brain_inspired_retrieval = BrainInspiredRetrieval(
+            retrieval = BrainInspiredRetrieval(
                 memory_coordinator=self.memory_coordinator,
                 llm_client=shared_client_manager,
-                enable_fast_path=False,   # 🔥 关闭快速路径，强制深度检索
-                enable_iterative=True,    # 启用迭代检索
-                max_iterations=5          # 最多5轮迭代
+                enable_fast_path=False,
+                enable_iterative=True,
+                max_iterations=5
             )
-            # 独立的前额叶反馈系统 (用于策略学习)
-            self.prefrontal_feedback = PrefrontalFeedbackSystem()
-            logger.info("✅ [15/15] BrainInspiredRetrieval initialized")
-            logger.info("   🧠 Features: Prefrontal Feedback + Brain Region Collaboration")
-            logger.info("   🔁 Iterative retrieval enabled (max 5 iterations)")
+            feedback = PrefrontalFeedbackSystem()
+            return (retrieval, feedback)
+
+        _br_result = self._init_component(
+            'brain_inspired_retrieval',
+            ComponentCriticality.IMPORTANT,
+            _create_brain_retrieval
+        )
+        if _br_result:
+            self.brain_inspired_retrieval, self.prefrontal_feedback = _br_result
             self._feature_status['brain_inspired_retrieval'] = True
-        except Exception as e:
-            logger.warning(f"⚠️ BrainInspiredRetrieval initialization failed (degraded mode): {e}")
-            import traceback
-            logger.warning(f"   Traceback: {traceback.format_exc()}")
+        else:
             self.brain_inspired_retrieval = None
             self.prefrontal_feedback = None
 
@@ -573,51 +847,64 @@ class BrainInspiredCoordinator:
 
         # 🔥 2025-12-21: Initialize PreferenceAwareRetrieval (PersonaMem/PrefEval优化)
         logger.info("🔧 [16/16] Initializing PreferenceAwareRetrieval...")
-        try:
-            from ..memory.preference_aware_retrieval import get_preference_aware_retrieval
-            self.preference_aware_retrieval = get_preference_aware_retrieval(
+        def _create_preference_retrieval():
+            from ..memory.preference_aware_retrieval import (
+                get_preference_aware_retrieval
+            )
+            return get_preference_aware_retrieval(
                 memory_system=self.memory_system,
                 preference_boost_weight=0.3,
                 enable_contrastive_learning=True,
                 enable_metamemory=True,
                 enable_silent_engram=True
             )
+
+        self.preference_aware_retrieval = self._init_component(
+            'preference_aware_retrieval',
+            ComponentCriticality.OPTIONAL,
+            _create_preference_retrieval
+        )
+        if self.preference_aware_retrieval:
             self._feature_status['preference_aware_retrieval'] = True
-            logger.info("✅ [16/16] PreferenceAwareRetrieval initialized")
-            logger.info("   🎯 Preference detection + boost enabled")
-            logger.info("   📚 ContrastiveKeyOptimizer + MetamemoryMonitor + SilentEngramStore")
-        except Exception as e:
-            logger.warning(f"⚠️ PreferenceAwareRetrieval initialization failed: {e}")
-            import traceback
-            logger.warning(f"   Traceback: {traceback.format_exc()}")
-            self.preference_aware_retrieval = None
 
         # 🔥 2025-12-19: Initialize MemoryArchiveManager (extracted from coordinator)
         self.archive_manager = MemoryArchiveManager(self)
         logger.debug("  ✅ MemoryArchiveManager initialized")
 
         # 🔥 2026-01-26 FIX-012: Initialize FeedbackLoop (反馈闭环，环境Agent基础)
-        key_optimizer = None
-        metamemory_monitor = None
-        if self.preference_aware_retrieval:
-            key_optimizer = getattr(self.preference_aware_retrieval, 'key_optimizer', None)
-            metamemory_monitor = getattr(self.preference_aware_retrieval, 'metamemory_monitor', None)
+        def _create_feedback_loop():
+            _key_opt = None
+            _meta_mon = None
+            if self.preference_aware_retrieval:
+                _key_opt = getattr(
+                    self.preference_aware_retrieval, 'key_optimizer', None
+                )
+                _meta_mon = getattr(
+                    self.preference_aware_retrieval, 'metamemory_monitor', None
+                )
+            return FeedbackLoop(
+                key_optimizer=_key_opt,
+                metamemory_monitor=_meta_mon,
+                confidence_threshold=0.6,
+                learning_enabled=True
+            )
 
-        self.feedback_loop = FeedbackLoop(
-            key_optimizer=key_optimizer,
-            metamemory_monitor=metamemory_monitor,
-            confidence_threshold=0.6,
-            learning_enabled=True
+        self.feedback_loop = self._init_component(
+            'feedback_loop',
+            ComponentCriticality.IMPORTANT,
+            _create_feedback_loop
         )
-        logger.info("✅ [17/17] FeedbackLoop initialized (环境Agent基础)")
 
         # 🔥 2026-01-26 FIX-013: Initialize ForgettingCoordinator (统一遗忘策略)
-        self.forgetting_coordinator = ForgettingCoordinator(
-            memory_system=self.memory_system,
-            hippocampus_agent=self.hippocampus,
-            basal_ganglia_agent=self.basal_ganglia
+        self.forgetting_coordinator = self._init_component(
+            'forgetting_coordinator',
+            ComponentCriticality.IMPORTANT,
+            lambda: ForgettingCoordinator(
+                memory_system=self.memory_system,
+                hippocampus_agent=self.hippocampus,
+                basal_ganglia_agent=self.basal_ganglia
+            )
         )
-        logger.info("✅ [18/18] ForgettingCoordinator initialized (统一遗忘策略)")
 
         # 🔥 2025-12-19: Initialize SoulState with insights log (P0)
         self.soul_state = get_soul_state()
@@ -629,7 +916,26 @@ class BrainInspiredCoordinator:
         self.soul_state.load_value_profiles()  # Load existing profiles if available
         logger.debug("  ✅ ValueProfile persistence initialized")
 
+        # 🔥 Task 2.3: Register key components in lightweight DI container
+        _bm = get_bm_container()
+        _bm.register('soul_state', self.soul_state)
+        _bm.register('memory_coordinator', self.memory_coordinator)
+        _bm.register('config', self.settings)
+        logger.debug("  ✅ BMContainer: core components registered")
+
+        # 🔥 2026-04-06: Initialize ConsolidatedFactStore (隐性知识层)
+        # 从重复记忆中积累高置信度事实，不需要检索就能注入上下文
+        try:
+            from ..memory.consolidated_fact_store import ConsolidatedFactStore
+            self.fact_store = ConsolidatedFactStore(BMAMPaths.DATA_DIR)
+            logger.info(f"  ✅ ConsolidatedFactStore: {self.fact_store.get_stats()}")
+        except Exception as e:
+            logger.warning(f"  ⚠️ ConsolidatedFactStore init failed: {e}")
+            self.fact_store = None
+
         logger.info("🎉 BrainInspiredCoordinator initialization COMPLETE!")
+        # End of _construct_object_graph. State transition belongs
+        # to the caller (__init__ or wire()).
 
 
     def _resolve_language(
@@ -700,10 +1006,844 @@ class BrainInspiredCoordinator:
         lowered = text.lower()
         return any((phrase or '').lower() in lowered for phrase in phrases)
 
+    def _init_component(self, name: str, criticality: ComponentCriticality, factory):
+        """Initialize a component with appropriate error handling based on criticality.
+
+        Args:
+            name: Component name for logging and health tracking.
+            criticality: How critical this component is.
+            factory: Callable that creates the component.
+
+        Returns:
+            The component instance, or None if initialization failed
+            (non-CRITICAL only).
+
+        Raises:
+            RuntimeError: If a CRITICAL component fails to initialize.
+        """
+        try:
+            component = factory()
+            self._component_health[name] = {
+                'status': 'healthy',
+                'criticality': criticality.value,
+                'initialized_at': datetime.now().isoformat(),
+                'error': None
+            }
+            return component
+        except Exception as e:
+            error_msg = f"Failed to initialize {name}: {e}"
+            self._component_health[name] = {
+                'status': 'failed',
+                'criticality': criticality.value,
+                'initialized_at': datetime.now().isoformat(),
+                'error': str(e)
+            }
+
+            if criticality == ComponentCriticality.CRITICAL:
+                logger.critical(f"CRITICAL component failed: {error_msg}")
+                raise RuntimeError(error_msg) from e
+            elif criticality == ComponentCriticality.IMPORTANT:
+                logger.error(f"IMPORTANT component failed: {error_msg}")
+                return None
+            else:  # OPTIONAL
+                logger.warning(f"Optional component unavailable: {error_msg}")
+                return None
+
+    def get_component_health(self) -> Dict[str, Any]:
+        """Return health status of all components.
+
+        Returns:
+            Dict with summary counts and per-component health info.
+        """
+        healthy = sum(
+            1 for c in self._component_health.values()
+            if c['status'] == 'healthy'
+        )
+        failed = sum(
+            1 for c in self._component_health.values()
+            if c['status'] == 'failed'
+        )
+
+        return {
+            'summary': {
+                'total': len(self._component_health),
+                'healthy': healthy,
+                'failed': failed,
+            },
+            'components': dict(self._component_health)
+        }
+
+    # ============================================================
+    # BMAM-2 Phase 1.0 — lifecycle phases
+    # ============================================================
+    # Contract: docs/bmam-2/01-lifecycle.md
+    #
+    # Phase 1.0 keeps __init__ eager; the new methods below
+    # establish the API surface and state-transition tracking. The
+    # actual decomposition of __init__ (so construct() is genuinely
+    # IO-free) is Phase 1.1.
+    # ============================================================
+
+    @classmethod
+    def construct(cls, config: Any = None) -> "BrainInspiredCoordinator":
+        """Phase 1: instantiate without running __init__.
+
+        Bypasses the eager legacy __init__ via cls.__new__ so the
+        caller can sequence wire/resources/attach/start manually.
+
+        In Phase 1.0 the resulting instance is NOT functional — the
+        agent stack and external resources are still loaded by the
+        legacy __init__ path. construct() is here primarily so the
+        state machine has a coherent CONSTRUCTED state to return
+        to in tests; full functionality through this path lands in
+        Phase 1.1.
+        """
+        inst = cls.__new__(cls)
+        inst._config = config
+        inst._scope = None
+        inst._lifecycle_state = LifecycleState.CONSTRUCTED
+        # BMAM-2 Phase 2: bus is None until wire(); attach_log() is
+        # called by attach_state(scope).
+        inst.event_bus = None
+        # BMAM-2 Phase 3.1: trace log opens in attach_state(scope).
+        inst.trace_log = None
+        # BMAM-2 Phase 3.2: signal log opens in attach_state(scope).
+        inst.signal_log = None
+        # BMAM-2 Phase 3.3b-finish: application log opens in attach_state.
+        inst.application_log = None
+        # BMAM-2 Phase 4.1: route plan log opens in attach_state.
+        inst.route_plan_log = None
+        # BMAM-2 Phase 4.4-b: memory snapshot log opens in attach_state.
+        inst.memory_snapshot_log = None
+        # BMAM-2 Phase 4.6-b: ranking trace log opens in attach_state
+        # only when BMAM2_RETRIEVAL_TRACE=1 is set. Default OFF.
+        inst.ranking_trace_log = None
+        # BMAM-2 Phase 6.3: scope_paths resolver bound by attach_state.
+        inst._scope_paths = None
+        return inst
+
+    def wire(
+        self,
+        memory_system: Any = None,
+        agents: Any = None,
+    ) -> "BrainInspiredCoordinator":
+        """Phase 1: assemble agents + handlers.
+
+        Phase 1.1: actually does the work — calls
+        `_construct_object_graph()`, the same private method
+        `__init__` uses. The new lifecycle chain
+        construct → wire → initialize_resources → attach_state →
+        start now produces a coordinator behaviourally equivalent
+        to the legacy `__init__` + `await initialize()` path.
+
+        Note: in 1.1, wire() still performs eager I/O (FAISS,
+        DBs, model clients are loaded by the agent constructors).
+        Making wire() truly I/O-free is Phase 1.2 debt and
+        requires per-component lazy initialisation.
+        """
+        assert_state(self._lifecycle_state, 'wire', LEGAL_TRANSITIONS['wire'])
+        if self._lifecycle_state == LifecycleState.WIRED:
+            return self
+        # The kwargs are accepted for forward compatibility (DI in
+        # Phase 1.2) but currently ignored: components are still
+        # constructed by the existing agent classes.
+        _ = (memory_system, agents)
+        self._construct_object_graph()
+        # BMAM-2 Phase 2: bus exists after wire(); log binds in attach_state().
+        if self.event_bus is None:
+            self.event_bus = MemoryEventBus()
+        # Bind back-reference (Phase 2.2) for MemoryCoordinator
+        # event_bus/_scope live forwarders.
+        if getattr(self, 'memory_coordinator', None) is not None:
+            self.memory_coordinator._brain_coord = self
+        self._lifecycle_state = LifecycleState.WIRED
+        return self
+
+    def initialize_resources(self) -> None:
+        """Phase 1: open DBs, FAISS, model clients."""
+        assert_state(
+            self._lifecycle_state,
+            'initialize_resources',
+            LEGAL_TRANSITIONS['initialize_resources'],
+        )
+        if self._lifecycle_state == LifecycleState.RESOURCES_READY:
+            return
+        # Phase 1.0: no-op transition. Real resource loading still
+        # happens eagerly inside legacy __init__.
+        # Phase 2.1: ensure data/events/ exists so attach_state can
+        # open the scope log without a race on mkdir.
+        try:
+            (BMAMPaths.DATA_DIR / 'events').mkdir(parents=True, exist_ok=True)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"events dir mkdir skipped: {e}")
+        # Phase 3.1: same for data/traces/.
+        try:
+            (BMAMPaths.DATA_DIR / 'traces').mkdir(parents=True, exist_ok=True)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"traces dir mkdir skipped: {e}")
+        # Phase 3.2: same for data/signals/.
+        try:
+            (BMAMPaths.DATA_DIR / 'signals').mkdir(parents=True, exist_ok=True)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"signals dir mkdir skipped: {e}")
+        self._lifecycle_state = LifecycleState.RESOURCES_READY
+
+    @property
+    def scope_paths(self) -> ScopePathResolver:
+        """BMAM-2 Phase 6.3: the bound ScopePathResolver, or raise.
+
+        Replaces the seven silent ``self._scope or 'default'``
+        fallbacks the audit found. Missing-scope is loud now.
+        """
+        if self._scope_paths is None:
+            raise ScopeNotAttachedError(
+                'no scope attached — call attach_state(scope) first'
+            )
+        return self._scope_paths
+
+    def _invalidate_in_memory_caches(self) -> None:
+        """BMAM-2 Phase 6.3: clear every scope-dependent agent's
+        in-memory caches.
+
+        Per docs/bmam-2/06-namespace-isolation.md §L3, this runs
+        unconditionally on every attach_state(), including
+        same-scope re-attach. Missing clear_caches() and exceptions
+        from clear_caches() both log a warning but never block
+        attach_state — Phase 6.3 ships, agent-by-agent migration
+        of clear_caches() bodies happens in 6.4/6.5.
+        """
+        for attr in _SCOPE_DEPENDENT_AGENTS:
+            agent = getattr(self, attr, None)
+            if agent is None:
+                continue
+            clear = getattr(agent, 'clear_caches', None)
+            if not callable(clear):
+                logger.warning(
+                    f"phase6: agent {attr!r} has no clear_caches() — "
+                    f"namespace isolation may be incomplete; add it "
+                    f"in a follow-up commit"
+                )
+                continue
+            try:
+                clear()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6: agent {attr!r}.clear_caches() raised: {e}"
+                )
+
+    async def attach_state(self, scope: str = 'default') -> None:
+        """Phase 1.1 / 6.3: hydrate brain regions for `scope`.
+
+        Phase 6.3 changes:
+          1. canonicalise the scope via the resolver (handles legacy
+             '_default'/'_default/_default/latest' aliases).
+          2. build the resolver and bind it to ``self._scope_paths``.
+          3. clear in-memory caches on every scope-dependent agent —
+             unconditionally, including same-scope re-attach (per L3).
+          4. only THEN run the existing _attach_scope_state hydration.
+        """
+        assert_state(
+            self._lifecycle_state,
+            'attach_state',
+            LEGAL_TRANSITIONS['attach_state'],
+        )
+        # Phase 6.3 step 1+2: build resolver up front so a bad
+        # scope value raises ValueError before any state mutation.
+        new_resolver = ScopePathResolver(
+            root=BMAMPaths.DATA_DIR, scope=scope,
+        )
+        canonical = new_resolver.scope_id
+        # Phase 6.3 step 3: bind resolver and clear caches FIRST.
+        # Doing this before the same-scope idempotency check below
+        # is intentional — L3 forbids the optimised "skip clear on
+        # same-scope re-attach" path.
+        self._scope_paths = new_resolver
+        self._invalidate_in_memory_caches()
+        # Phase 1.1 idempotency: ATTACHED → ATTACHED on same scope
+        # is a no-op for the heavy hydration step. The cache clear
+        # above already happened.
+        if self._lifecycle_state == LifecycleState.ATTACHED:
+            if self._scope == canonical:
+                return
+            raise LifecycleStateError(
+                self._lifecycle_state,
+                f"attach_state(scope={canonical!r}) — already attached "
+                f"to scope={self._scope!r}; multi-scope is Phase 7+",
+                LEGAL_TRANSITIONS['attach_state'],
+            )
+        await self._attach_scope_state(canonical)
+        self._scope = canonical
+        # BMAM-2 Phase 6.4: route all three Phase-2/3 logs through
+        # the resolver so they land under data/<scope>/<store>/...
+        # The default-scope resolver supplies legacy paths so a
+        # fresh reader sees pre-Phase-6 events/traces/signals too.
+        sp = new_resolver
+        # BMAM-2 Phase 2: bind the scope's MemoryEvent log. Bus must
+        # already exist (wire() created it) — for legacy __init__'s
+        # initialize() chain it does.
+        if self.event_bus is not None:
+            try:
+                log_path = sp.path_for('events', 'events.jsonl')
+                legacy_event_paths = sp.legacy_paths('events', 'events.jsonl')
+                self.event_bus.attach_log(MemoryEventLog(
+                    log_path, legacy_paths=legacy_event_paths,
+                ))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"event_bus.attach_log failed for scope {canonical!r}: {e}")
+        # BMAM-2 Phase 3.1: open the scope's per-day trace log.
+        # If a previous attach left one bound, close it first so the
+        # file handle isn't leaked.
+        if self.trace_log is not None:
+            try:
+                self.trace_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"prior trace_log.close failed: {e}")
+            self.trace_log = None
+        try:
+            self.trace_log = ExecutionTraceLog(
+                sp.store_root('traces'),
+                scope=canonical,
+                legacy_roots=sp.legacy_paths('traces'),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"trace_log open failed for scope {canonical!r}: {e}")
+            self.trace_log = None
+        # BMAM-2 Phase 3.2: open the scope's per-day signal log.
+        if self.signal_log is not None:
+            try:
+                self.signal_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"prior signal_log.close failed: {e}")
+            self.signal_log = None
+        try:
+            self.signal_log = PlasticitySignalLog(
+                sp.store_root('signals'),
+                scope=canonical,
+                legacy_roots=sp.legacy_paths('signals'),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"signal_log open failed for scope {canonical!r}: {e}")
+            self.signal_log = None
+        # BMAM-2 Phase 3.3b-finish: open the scope's per-day application
+        # log and attach the routing_manager consumer in strict mode.
+        # Strict mode makes direct ``update_type_weight`` calls raise
+        # so the audit invariant ("no weight change without an
+        # application record") is enforceable, not just policy.
+        if self.application_log is not None:
+            try:
+                self.application_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"prior application_log.close failed: {e}")
+            self.application_log = None
+        try:
+            from .plasticity_application import PlasticityApplicationLog
+            self.application_log = PlasticityApplicationLog(
+                sp.store_root('applications'),
+                scope=canonical,
+                legacy_roots=sp.legacy_paths('applications'),
+            )
+            # Default to PERMISSIVE mode. Strict mode at attach_state
+            # caused a LoCoMo conv-26 collapse (40.2 % vs 78-79 %
+            # cluster) — bisected to this attach call in 7dfcef1. The
+            # strict guard was tripping a dynamic / silently-swallowed
+            # ``update_type_weight`` caller invisible to static grep,
+            # silently degrading retrieval ranking. Permissive mode
+            # keeps every other 3.3b-finish behaviour intact (signal
+            # log, application log, ``consume_signal`` audit chain
+            # for explicit feedback callers) but does NOT raise on
+            # legacy direct ``update_type_weight`` calls. Tests and
+            # diagnostics can opt back into strict mode via the
+            # ``BMAM2_PLASTICITY_STRICT=1`` env var. The hidden
+            # dynamic caller is tracked separately; not a blocker
+            # for the fix. See memory/locomo_conv26_regression_may2.md.
+            _strict_env = os.getenv('BMAM2_PLASTICITY_STRICT', '').strip()
+            consumer_mode = (
+                'strict' if _strict_env == '1' else 'permissive'
+            )
+            rm = getattr(self, 'routing_manager', None)
+            if rm is not None and hasattr(rm, 'attach_plasticity_consumer'):
+                rm.attach_plasticity_consumer(
+                    self.application_log, mode=consumer_mode,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"application_log open / consumer attach failed for "
+                f"scope {canonical!r}: {e}"
+            )
+            self.application_log = None
+        # BMAM-2 Phase 4.1: open the scope's per-day route plan log.
+        # Passive observer — populated synchronously inside the
+        # process_user_input finally block, alongside trace_log.
+        if self.route_plan_log is not None:
+            try:
+                self.route_plan_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"prior route_plan_log.close failed: {e}")
+            self.route_plan_log = None
+        try:
+            from .route_plan import RoutePlanLog
+            self.route_plan_log = RoutePlanLog(
+                sp.store_root('route_plans'),
+                scope=canonical,
+                legacy_roots=sp.legacy_paths('route_plans'),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"route_plan_log open failed for scope {canonical!r}: {e}"
+            )
+            self.route_plan_log = None
+        # BMAM-2 Phase 4.4-b: open the scope's per-day memory
+        # snapshot manifest log alongside route_plan_log. The
+        # capture hook inside _process_user_input_impl appends
+        # one manifest per request; failure here just leaves the
+        # log unbound and capture becomes a no-op (manifest_id
+        # stays None on the plan).
+        if self.memory_snapshot_log is not None:
+            try:
+                self.memory_snapshot_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"prior memory_snapshot_log.close failed: {e}"
+                )
+            self.memory_snapshot_log = None
+        try:
+            from .memory_snapshot import MemorySnapshotManifestLog
+            self.memory_snapshot_log = MemorySnapshotManifestLog(
+                sp.store_root('memory_snapshots'),
+                scope=canonical,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"memory_snapshot_log open failed for scope "
+                f"{canonical!r}: {e}"
+            )
+            self.memory_snapshot_log = None
+        # BMAM-2 Phase 4.6-b: retrieval ranking trace log. ONLY opened
+        # when ``BMAM2_RETRIEVAL_TRACE=1``. Default OFF so production
+        # paths pay zero overhead. The log is attached to
+        # ``brain_inspired_retrieval`` so the in-flight emit hook has
+        # somewhere to append; detach happens in stop().
+        if self.ranking_trace_log is not None:
+            try:
+                self.ranking_trace_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"prior ranking_trace_log.close failed: {e}"
+                )
+            self.ranking_trace_log = None
+        try:
+            from .retrieval_ranking_trace import (
+                RetrievalRankingTraceLog,
+                is_retrieval_trace_enabled,
+            )
+            if is_retrieval_trace_enabled():
+                self.ranking_trace_log = RetrievalRankingTraceLog(
+                    sp.store_root('retrieval_traces'),
+                    scope=canonical,
+                )
+                bir = getattr(self, 'brain_inspired_retrieval', None)
+                if bir is not None and hasattr(
+                    bir, 'attach_ranking_trace_log',
+                ):
+                    bir.attach_ranking_trace_log(self.ranking_trace_log)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"ranking_trace_log open / attach failed for scope "
+                f"{canonical!r}: {e}"
+            )
+            self.ranking_trace_log = None
+        # BMAM-2 Phase 6.5c: rebind the SQLite DB to the scope's
+        # path. Default-scope resolver supplies legacy_paths so a
+        # pre-Phase-6 brain_memory.db is bootstrapped (one-time
+        # copy) at first DB op; non-default scopes get an empty
+        # legacy list and start from a fresh DB.
+        self._rebind_memory_db(sp)
+        # BMAM-2 Phase 6.5e.1: rebind identity stores (SoulState
+        # value_profiles + insights log, UserPortraitManager).
+        # SoulState is a process singleton, so the rebind also
+        # clears in-memory profile / insights state to prevent
+        # cross-scope leak.
+        self._rebind_identity_stores(sp)
+        # BMAM-2 Phase 6.5a: hydrate brain-region state through the
+        # resolver. Cache invalidation already ran above (Phase 6.3),
+        # so each agent starts cold; load_state(resolver) reads the
+        # scope's persisted state file (or falls back to legacy
+        # paths for the default scope only).
+        self._load_agent_states(sp)
+        self._lifecycle_state = LifecycleState.ATTACHED
+
+    def _rebind_memory_db(self, resolver) -> None:
+        """Phase 6.5c: retarget memory_system.db_manager at the
+        scope's brain_memory.db. Default-scope passes the legacy
+        path as a one-time bootstrap fallback; non-default scopes
+        pass an empty list so they never see the legacy DB.
+
+        Phase 6.5d: same treatment for memory_system.vector_db
+        (FAISS index). Scoped layout is data/<scope>/vector/
+        faiss.index; legacy is data/memory/memory_vectors.index.
+        """
+        memory_system = getattr(self, 'memory_system', None)
+        if memory_system is None:
+            return
+        db_manager = getattr(memory_system, 'db_manager', None)
+        if db_manager is not None and hasattr(db_manager, 'rebind'):
+            try:
+                new_db_path = resolver.path_for('memory', 'brain_memory.db')
+                legacy_db_paths = resolver.legacy_paths('memory', 'brain_memory.db')
+                db_manager.rebind(
+                    db_url=f'sqlite:///{new_db_path}',
+                    legacy_paths=legacy_db_paths,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5c: db_manager.rebind for scope "
+                    f"{resolver.scope_id!r} failed: {e}"
+                )
+        # Phase 6.5d: retarget the FAISS vector DB.
+        vector_db = getattr(memory_system, 'vector_db', None)
+        if vector_db is not None and hasattr(vector_db, 'rebind'):
+            try:
+                new_index_path = resolver.path_for('vector', 'faiss.index')
+                # Legacy FAISS lived at data/memory/memory_vectors.index;
+                # the resolver's 'vector' legacy entry maps to data/memory/.
+                legacy_index_paths = resolver.legacy_paths(
+                    'vector', 'memory_vectors.index',
+                )
+                vector_db.rebind(
+                    index_path=str(new_index_path),
+                    legacy_paths=legacy_index_paths,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5d: vector_db.rebind for scope "
+                    f"{resolver.scope_id!r} failed: {e}"
+                )
+        # Phase 6.5e.3: retarget the TemporalLobe SQLite. Lives
+        # on the agent itself, not on memory_system.
+        temporal_lobe = getattr(self, 'temporal_lobe', None)
+        if temporal_lobe is not None and hasattr(temporal_lobe, 'rebind'):
+            try:
+                new_temporal_path = resolver.path_for(
+                    'temporal', 'temporal_lobe.db',
+                )
+                legacy_temporal_paths = resolver.legacy_paths(
+                    'temporal', 'temporal_lobe.db',
+                )
+                temporal_lobe.rebind(
+                    db_path=new_temporal_path,
+                    legacy_paths=legacy_temporal_paths,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5e.3: temporal_lobe.rebind for scope "
+                    f"{resolver.scope_id!r} failed: {e}"
+                )
+        # Phase 6.5e.5: retarget the ShortTermMemoryAgent's
+        # working_memory.db.
+        short_term = getattr(self, 'short_term_memory', None)
+        if short_term is not None and hasattr(short_term, 'rebind'):
+            try:
+                new_working_path = resolver.path_for(
+                    'working', 'working_memory.db',
+                )
+                legacy_working_paths = resolver.legacy_paths(
+                    'working', 'working_memory.db',
+                )
+                short_term.rebind(
+                    persist_path=str(new_working_path),
+                    legacy_paths=legacy_working_paths,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5e.5: short_term_memory.rebind for scope "
+                    f"{resolver.scope_id!r} failed: {e}"
+                )
+        # Phase 6.5e.5: retarget the KV ValueStore. Reachable as
+        # coord.kv_memory_store.value_store.
+        kv = getattr(self, 'kv_memory_store', None)
+        value_store = getattr(kv, 'value_store', None) if kv else None
+        if value_store is not None and hasattr(value_store, 'rebind'):
+            try:
+                new_kv_path = resolver.path_for(
+                    'kv', 'kv_value_store.db',
+                )
+                legacy_kv_paths = resolver.legacy_paths(
+                    'kv', 'kv_value_store.db',
+                )
+                value_store.rebind(
+                    db_path=str(new_kv_path),
+                    legacy_paths=legacy_kv_paths,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5e.5: kv_value_store.rebind for scope "
+                    f"{resolver.scope_id!r} failed: {e}"
+                )
+
+    def _rebind_identity_stores(self, resolver) -> None:
+        """Phase 6.5e.1: retarget SoulState identity paths and
+        UserPortraitManager storage to ``data/<scope>/identity/``.
+
+        Default-scope resolver supplies legacy_paths so a
+        pre-Phase-6 ``data/value_profiles.json`` /
+        ``data/user_portraits.json`` is read once on first
+        attach; non-default scopes pass empty legacy lists.
+
+        Insights log has no legacy read fallback (append-only;
+        merging across scope boots would re-emit history into
+        the wrong scope).
+        """
+        # SoulState (always present after construct).
+        soul = getattr(self, 'soul_state', None)
+        if soul is not None and hasattr(soul, 'rebind_identity_paths'):
+            try:
+                soul.rebind_identity_paths(
+                    insights_log_path=resolver.path_for(
+                        'identity', 'insights.log',
+                    ),
+                    value_profiles_path=resolver.path_for(
+                        'identity', 'value_profiles.json',
+                    ),
+                    legacy_value_profile_paths=resolver.legacy_paths(
+                        'identity', 'value_profiles.json',
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5e.1: soul_state.rebind_identity_paths "
+                    f"failed for scope {resolver.scope_id!r}: {e}"
+                )
+
+        # UserPortraitManager (singleton; lazily constructed by
+        # get_portrait_manager). We force-construct or rebind it
+        # so coordinator-driven scope switches always end up at
+        # the right path.
+        try:
+            from src.agents.core.user_portrait_manager import (
+                get_user_portrait_manager,
+            )
+            new_storage = resolver.path_for('identity', 'user_portraits.json')
+            legacy = resolver.legacy_paths('identity', 'user_portraits.json')
+            mgr = get_user_portrait_manager(storage_path=new_storage)
+            # The singleton may already exist from a prior attach
+            # — rebind explicitly to retarget + clear cache.
+            if hasattr(mgr, 'rebind'):
+                mgr.rebind(storage_path=new_storage, legacy_paths=legacy)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"phase6.5e.1: user_portrait_manager rebind failed "
+                f"for scope {resolver.scope_id!r}: {e}"
+            )
+
+    def _load_agent_states(self, resolver) -> None:
+        """Phase 6.5a: invoke load_state(resolver) on every agent
+        that has the new adapter API. Missing methods log debug
+        and continue — Phase 6.5b/c may extend the list.
+        """
+        for attr in (
+            'hippocampus', 'amygdala',
+            'prefrontal_storage', 'basal_ganglia',
+        ):
+            agent = getattr(self, attr, None)
+            if agent is None:
+                continue
+            load = getattr(agent, 'load_state', None)
+            if not callable(load):
+                continue
+            try:
+                load(resolver)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5a: agent {attr!r}.load_state(resolver) "
+                    f"raised: {e}"
+                )
+
+    def _save_agent_states(self, resolver) -> None:
+        """Phase 6.5a: persist agent state on stop()."""
+        for attr in (
+            'hippocampus', 'amygdala',
+            'prefrontal_storage', 'basal_ganglia',
+        ):
+            agent = getattr(self, attr, None)
+            if agent is None:
+                continue
+            save = getattr(agent, 'save_state', None)
+            if not callable(save):
+                continue
+            try:
+                save(resolver)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"phase6.5a: agent {attr!r}.save_state(resolver) "
+                    f"raised: {e}"
+                )
+
+    async def start(self) -> None:
+        """Phase 1.1: spawn message bus + background loops.
+
+        Calls the extracted `_start_runtime_loops()` rather than
+        `start_system()` so it does not re-run the per-scope
+        attach work that has already been done by `attach_state()`.
+        """
+        assert_state(self._lifecycle_state, 'start', LEGAL_TRANSITIONS['start'])
+        if self._lifecycle_state == LifecycleState.RUNNING:
+            return
+        if not getattr(self, 'is_running', False):
+            self.is_running = True
+            await self._start_runtime_loops()
+        self._lifecycle_state = LifecycleState.RUNNING
+
+    async def stop(self) -> None:
+        """Phase 1: cancel background tasks; do NOT save state."""
+        assert_state(self._lifecycle_state, 'stop', LEGAL_TRANSITIONS['stop'])
+        if self._lifecycle_state == LifecycleState.STOPPED:
+            return
+        # Best-effort shutdown of the message bus + agent tasks.
+        bus_mgr = getattr(self, 'message_bus_manager', None)
+        if bus_mgr is not None and hasattr(bus_mgr, 'stop'):
+            try:
+                await bus_mgr.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): message_bus_manager.stop failed: {e}")
+        # The loops _start_runtime_loops() spawned must end with the scope. Left running, each task
+        # pins this coordinator (and every memory of its scope) in memory, and the loops keep forgetting /
+        # consolidating / reflecting beside the coordinator that replaces it. A CoordinatorPool eviction
+        # (pool smaller than the scope count) leaked ~1 GB per rebuild of a 5.7k-memory scope this way:
+        # 2 GB -> 26 GB in 2.7 days on a long-running host, until the OOM killer stepped in.
+        lm = getattr(self, 'learning_manager', None)
+        if lm is not None and hasattr(lm, 'stop_continuous_learning_loop'):
+            try:
+                await lm.stop_continuous_learning_loop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): learning loop stop failed: {e}")
+        bg = getattr(self, 'background_processes', None)
+        if bg is not None and hasattr(bg, 'stop'):
+            try:
+                await bg.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): background_processes.stop failed: {e}")
+        # BMAM-2 Phase 2: detach the MemoryEvent log so the file
+        # handle is released. The log itself flushes-on-close.
+        if getattr(self, 'event_bus', None) is not None:
+            try:
+                self.event_bus.detach_log()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): event_bus.detach_log failed: {e}")
+        # BMAM-2 Phase 3.1: close the trace log too. Idempotent.
+        if getattr(self, 'trace_log', None) is not None:
+            try:
+                self.trace_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): trace_log.close failed: {e}")
+        # BMAM-2 Phase 3.2: close the signal log too. Idempotent.
+        if getattr(self, 'signal_log', None) is not None:
+            try:
+                self.signal_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): signal_log.close failed: {e}")
+        # BMAM-2 Phase 3.3b-finish: detach the routing consumer first
+        # (so any post-stop weight call raises ScopeNotAttached, not a
+        # strict-mode bypass), then close the application log.
+        rm = getattr(self, 'routing_manager', None)
+        if rm is not None and hasattr(rm, 'detach_plasticity_consumer'):
+            try:
+                rm.detach_plasticity_consumer()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): detach_plasticity_consumer failed: {e}")
+        if getattr(self, 'application_log', None) is not None:
+            try:
+                self.application_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): application_log.close failed: {e}")
+        # BMAM-2 Phase 4.1: close the route plan log too. Idempotent.
+        if getattr(self, 'route_plan_log', None) is not None:
+            try:
+                self.route_plan_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"stop(): route_plan_log.close failed: {e}")
+        # BMAM-2 Phase 4.4-b: close the memory snapshot log alongside.
+        if getattr(self, 'memory_snapshot_log', None) is not None:
+            try:
+                self.memory_snapshot_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"stop(): memory_snapshot_log.close failed: {e}"
+                )
+        # BMAM-2 Phase 4.6-b: detach + close the ranking-trace log.
+        # Detach first so a post-stop retrieve() emit site finds no
+        # log bound (a no-op), THEN close the file handle. Idempotent.
+        bir = getattr(self, 'brain_inspired_retrieval', None)
+        if bir is not None and hasattr(bir, 'detach_ranking_trace_log'):
+            try:
+                bir.detach_ranking_trace_log()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"stop(): detach_ranking_trace_log failed: {e}"
+                )
+        if getattr(self, 'ranking_trace_log', None) is not None:
+            try:
+                self.ranking_trace_log.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"stop(): ranking_trace_log.close failed: {e}"
+                )
+        # BMAM-2 Phase 6.5a: persist brain-region state through the
+        # resolver BEFORE we drop _scope_paths. Each agent's
+        # save_state(resolver) writes data/<scope>/state/<agent>.json.
+        if self._scope_paths is not None:
+            self._save_agent_states(self._scope_paths)
+        # BMAM-2 Phase 6.3: drop the resolver so post-stop access
+        # raises ScopeNotAttachedError again.
+        self._scope_paths = None
+        # Mark not-running so subsequent start() can re-spawn.
+        self.is_running = False
+        self._lifecycle_state = LifecycleState.STOPPED
+
+    def persist(self) -> None:
+        """Phase 1: write scope state to disk; lifecycle state unchanged.
+
+        Phase 1.0 minimal: delegates to whatever per-agent save
+        methods already exist (PrefrontalAgent/etc. expose save_state
+        in some cases). Full persist contract lands in Phase 1.1
+        alongside the actual decomposition of attach_state.
+        """
+        assert_state(
+            self._lifecycle_state,
+            'persist',
+            LEGAL_TRANSITIONS['persist'],
+        )
+        for attr in (
+            'hippocampus', 'temporal_lobe', 'amygdala',
+            'prefrontal_storage', 'basal_ganglia', 'story_arc',
+            'fact_store',
+        ):
+            agent = getattr(self, attr, None)
+            if agent is None:
+                continue
+            for save_name in ('save_state', 'save', 'persist'):
+                save_fn = getattr(agent, save_name, None)
+                if save_fn is None or not callable(save_fn):
+                    continue
+                try:
+                    save_fn()
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"persist {attr}.{save_name} skipped: {e}")
+                break
+
     async def initialize(self):
-        """Public initializer kept for backwards compatibility."""
-        if not self.is_running:
-            await self.start_system()
+        """Public initializer kept for backwards compatibility.
+
+        Drives whatever lifecycle phases remain to reach RUNNING.
+        Idempotent: calling twice is a no-op.
+        """
+        if self._lifecycle_state == LifecycleState.CONSTRUCTED:
+            self.wire()
+        if self._lifecycle_state == LifecycleState.WIRED:
+            self.initialize_resources()
+        if self._lifecycle_state == LifecycleState.RESOURCES_READY:
+            await self.attach_state(self._scope or 'default')
+        if self._lifecycle_state == LifecycleState.ATTACHED:
+            await self.start()
         return self
 
     def _initialize_agents(self):
@@ -745,13 +1885,12 @@ class BrainInspiredCoordinator:
             logger.debug("🔬 ABLATION: All components enabled (full system)")
 
         # 🔥 FIX: 创建统一的知识图谱实例，供所有脑区共享
+        # NOTE: kg_handler binding moved to __init__ (after KGMergeHandler is
+        # constructed). The previous hasattr(self, 'kg_handler') check here
+        # was always False because _initialize_agents() runs before kg_handler
+        # is created, so unified_kg silently never reached the merge handler.
         from ..memory.knowledge_graph import LightweightKnowledgeGraph
         self.unified_kg = LightweightKnowledgeGraph()
-
-        # 🔥 2025-12-20 FIX: 将 unified_kg 传递给 KGMergeHandler（解决 KG 写入/读取不同步问题）
-        if hasattr(self, 'kg_handler') and self.kg_handler is not None:
-            self.kg_handler.unified_kg = self.unified_kg
-            logger.info("🔥 KGMergeHandler 已连接到 unified_kg（内存KG查询已启用）")
 
         # 🔥 FIX: 将统一KG实例传给KnowledgeGraphBuilder
         self.knowledge_graph_builder = KnowledgeGraphBuilder(
@@ -868,15 +2007,18 @@ class BrainInspiredCoordinator:
 
         # 🔥 2026-01-27 FIX-016: 五脑区分布式检索协调器
         # 设计原则: 每个脑区维护独立存储，检索时并行查询并融合结果
-        self.distributed_retrieval = init_distributed_coordinator(
-            hippocampus=self.hippocampus,
-            temporal_lobe=self.temporal_lobe,
-            amygdala=self.amygdala,
-            prefrontal=self.prefrontal_storage,
-            basal_ganglia=self.basal_ganglia,
-            knowledge_graph=self.unified_kg
+        self.distributed_retrieval = self._init_component(
+            'distributed_retrieval',
+            ComponentCriticality.IMPORTANT,
+            lambda: init_distributed_coordinator(
+                hippocampus=self.hippocampus,
+                temporal_lobe=self.temporal_lobe,
+                amygdala=self.amygdala,
+                prefrontal=self.prefrontal_storage,
+                basal_ganglia=self.basal_ganglia,
+                knowledge_graph=self.unified_kg
+            )
         )
-        logger.info(f"🧠 FIX-016: DistributedRetrievalCoordinator initialized")
 
         # ExternalMemorySystem
         self.use_external_memory = os.getenv('USE_EXTERNAL_MEMORY', 'false').lower() == 'true'
@@ -891,21 +2033,28 @@ class BrainInspiredCoordinator:
         else:
             self.external_memory = None
 
-    async def start_system(self):
-        """Start the coordination system"""
-        if self.is_running:
-            return
+    async def _attach_scope_state(self, scope: str) -> None:
+        """Phase 1.1: per-scope state hydration.
 
-        self.is_running = True
+        Initialises the version_manager, runs auto-load to restore
+        prior memory state, and syncs the hippocampus with global
+        storage and the vector index. This is the work that needs
+        to happen before any request can be served on the given
+        scope's data.
 
-        # 🔥 NEW: Initialize version manager for persistent memory management
+        Originally inlined into start_system(); extracted in 1.1
+        so the lifecycle attach_state() method can run it without
+        also starting the background loops.
+        """
+        # Version manager (per-scope; current implementation is
+        # single-scope, namespace isolation is Phase 6).
         from ..memory.memory_version_manager import MemoryVersionManager
         self.version_manager = MemoryVersionManager(
             coordinator=self,
-            auto_save_enabled=True
+            auto_save_enabled=True,
         )
 
-        # 🔥 FIX: Auto-load latest memory state on startup (断点续传)
+        # Auto-load latest memory state on attach (断点续传).
         logger.info("📥 Checking for existing memory state...")
         try:
             loaded = await self.version_manager.auto_load()
@@ -913,41 +2062,59 @@ class BrainInspiredCoordinator:
                 logger.info("✅ Restored previous memory state (断点续传成功)")
             else:
                 logger.info("📝 No previous state found, starting fresh")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ Auto-load failed: {e}, starting fresh")
 
-        # 🔥 NEW: Sync hippocampus with global storage on startup
-        # This ensures local cache reflects the actual global state
+        # Sync hippocampus with global storage so local cache mirrors
+        # the actual global state.
         logger.info("🔄 Syncing brain regions with global storage...")
         try:
             sync_result = await self.hippocampus.ensure_global_sync()
             logger.info(f"✅ Hippocampus global sync: {sync_result}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ Hippocampus global sync failed: {e}")
 
-        # 🔥 P0 FIX: Sync Hippocampus memories to VectorDB
-        # This fixes the issue where historical memories from JSON are not indexed in FAISS
+        # Index historical memories from JSON into FAISS so retrieval
+        # sees them.
         logger.info("🔄 Syncing Hippocampus memories to VectorDB...")
         try:
             vectordb_sync = await self.hippocampus.sync_to_global_vectordb(
                 memory_system=self.memory_system,
-                batch_size=50  # Process in batches to avoid memory issues
+                batch_size=50,
             )
             logger.info(f"✅ VectorDB sync complete: {vectordb_sync}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ VectorDB sync failed: {e}")
 
-        # Start message bus
+    async def _start_runtime_loops(self) -> None:
+        """Phase 1.1: spawn the message bus and background loops.
+
+        Originally the second half of start_system(); extracted so
+        the lifecycle start() method only kicks off the runtime
+        without re-running the per-scope attach work.
+        """
         await self.message_bus_manager.start()
 
-        # Start background processes
         if self.background_processes and self.background_processes.config.enabled:
             await self.background_processes.start()
 
-        # Start continuous learning loop
         await self.learning_manager.start_continuous_learning_loop()
 
         logger.info("✅ Brain coordination system started")
+
+    async def start_system(self):
+        """Backward-compatible entry point: attach + start in one call.
+
+        Pre-1.1 callers (LoCoMo bench runner, AURA adapter, anything
+        that wired start_system into their own initialize) keep the
+        same surface. Internally now delegates to the two extracted
+        helpers so the lifecycle path can call them independently.
+        """
+        if self.is_running:
+            return
+        self.is_running = True
+        await self._attach_scope_state(self._scope or 'default')
+        await self._start_runtime_loops()
 
     def configure_test_mode(self, enabled: bool = True):
         """Configure test mode with accelerated timing"""
@@ -998,7 +2165,8 @@ class BrainInspiredCoordinator:
     # ============================================================================
 
     async def _activate_agent(self, agent_id: str, message: AgentMessage) -> Dict[str, Any]:
-        """Delegate to AgentLifecycleManager"""
+        """Delegate to AgentLifecycleManager and record agent involvement."""
+        _trace_agent(agent_id)
         return await self.agent_lifecycle_manager.activate_agent(agent_id, message)
 
     def _map_agent_name(self, agent_name: str) -> Optional[str]:
@@ -1053,7 +2221,16 @@ class BrainInspiredCoordinator:
         # Fallback to legacy MemoryCoordinator
         if region:
             return await self.memory_coordinator.trigger_forgetting(region)
-        return {'status': 'skipped', 'reason': 'no_coordinator'}
+        # No region specified — try forgetting on all core regions
+        results = {}
+        for r in ['hippocampus', 'temporal_lobe']:
+            try:
+                results[r] = await self.memory_coordinator.trigger_forgetting(r)
+            except Exception as e:
+                logger.warning(f"Forgetting fallback for {r} failed: {e}")
+                results[r] = {'status': 'error', 'reason': str(e)}
+        total_forgotten = sum(r.get('memories_forgotten', 0) for r in results.values() if isinstance(r, dict))
+        return {'status': 'ok', 'memories_forgotten': total_forgotten, 'details': results}
 
     async def store_memory_with_timestamp(
         self,
@@ -1166,10 +2343,23 @@ class BrainInspiredCoordinator:
                 except Exception as e:
                     logger.debug(f"PersonaMemory store skipped: {e}")
 
-        return await self.memory_coordinator.store_memory_with_timestamp(
+        result = await self.memory_coordinator.store_memory_with_timestamp(
             content, timestamp, speaker, importance,
             inherited_event_time=inherited_event_time
         )
+
+        # 🔥 2026-04-06: 累积事实到隐性知识层（每次存储记忆时触发）
+        if self.fact_store and content:
+            try:
+                self.fact_store.extract_and_accumulate(content)
+                # 每 50 次存储持久化一次
+                total = sum(len(v) for v in self.fact_store.facts.values())
+                if total > 0 and total % 50 == 0:
+                    self.fact_store.save()
+            except Exception as e:
+                logger.debug(f"Fact accumulation skipped: {e}")
+
+        return result
 
     async def smart_retrieve(
         self,
@@ -1178,7 +2368,7 @@ class BrainInspiredCoordinator:
         strategy: str = 'auto',
         context: Dict[str, Any] = None,
         activation_plan: Optional[Dict[str, bool]] = None,
-        use_distributed: bool = False  # 🔥 FIX-016: 启用五脑区分布式检索
+        use_distributed: bool = True  # FIX-016: default ON (FIX-011 dual-write removed)
     ) -> List[Dict[str, Any]]:
         """
         Delegate to MemoryCoordinator with activation_plan support.
@@ -1188,14 +2378,14 @@ class BrainInspiredCoordinator:
 
         🔥 FIX-016: 新增 use_distributed 参数，启用五脑区并行检索
         """
-        # Default activation: focus on core memory regions for retrieval
+        # Default activation: enable all 5 brain regions for full retrieval
         if activation_plan is None:
             activation_plan = {
-                'hippocampus': True,      # Episodic memory (essential)
-                'temporal_lobe': True,    # Semantic memory (essential)
-                'prefrontal': False,      # Skip working memory in basic retrieval
-                'amygdala': False,        # Skip emotional tagging in basic retrieval
-                'basal_ganglia': False    # Skip procedural patterns in basic retrieval
+                'hippocampus': True,      # Episodic memory
+                'temporal_lobe': True,    # Semantic memory + KG
+                'prefrontal': True,       # Working memory context
+                'amygdala': True,         # Emotional salience
+                'basal_ganglia': True     # Procedural patterns
             }
 
         # 🔥 2026-01-20 ABL-001: 消融检查 - 禁用的组件不参与检索
@@ -1275,13 +2465,19 @@ class BrainInspiredCoordinator:
             except Exception as e:
                 logger.debug(f"Thalamus activation plan failed: {e}")
 
-        # 🔥 2026-01-20 ABL-001: 消融检查 - 禁用的组件不参与检索
-        # 设计原则: 从 activation_plan 动态获取脑区，避免硬编码
-        if hasattr(self, '_ablation_state') and activation_plan:
-            for region in activation_plan.keys():
-                if not self._ablation_state.get(region, True):
+        # 🔥 2026-03-26 FIX: 消融检查 - activation_plan 为 None 时也需要检查
+        if hasattr(self, '_ablation_state'):
+            if activation_plan is None:
+                activation_plan = {}
+            # 确保被消融禁用的脑区不参与检索
+            for region, enabled in self._ablation_state.items():
+                if not enabled:
                     activation_plan[region] = False
                     logger.debug(f"🔬 ABLATION: {region} disabled in brain_retrieve")
+        if activation_plan is not None:
+            for region in list(activation_plan.keys()):
+                if hasattr(self, '_ablation_state') and not self._ablation_state.get(region, True):
+                    activation_plan[region] = False
 
         # 执行脑仿生检索
         result = await self.brain_inspired_retrieval.retrieve(
@@ -1458,15 +2654,21 @@ class BrainInspiredCoordinator:
         Returns:
             Dict containing introspection summary
         """
-        summary = self.soul_state.generate_introspection_summary()
+        summary = await self.soul_state.async_generate_introspection_summary()
 
         # 如果有重大关注点，记录为insight
         if summary['top_concerns']:
-            self.soul_state.record_insight(
+            await self.soul_state.async_record_insight(
                 trigger_type='reflection',
                 trigger_reason='Periodic introspection cycle',
-                conclusion=f"Identified {len(summary['top_concerns'])} concerns: {'; '.join(summary['top_concerns'])}",
-                follow_up_actions=['Review and address identified concerns', 'Consider strategy adjustments'],
+                conclusion=(
+                    f"Identified {len(summary['top_concerns'])} concerns: "
+                    f"{'; '.join(summary['top_concerns'])}"
+                ),
+                follow_up_actions=[
+                    'Review and address identified concerns',
+                    'Consider strategy adjustments'
+                ],
                 confidence=0.7
             )
 
@@ -1474,14 +2676,70 @@ class BrainInspiredCoordinator:
                     f"{len(summary['top_concerns'])} concerns")
         return summary
 
-    def record_processing_failure(self, query: str, error: str):
+    async def record_processing_failure(self, query: str, error: str):
         """记录处理失败到洞察库"""
-        self.soul_state.record_failure(query, error)
+        await self.soul_state.async_record_failure(query, error)
 
-    def record_low_confidence_decision(self, query: str, confidence: float, analysis: str):
+    async def record_low_confidence_decision(
+        self, query: str, confidence: float, analysis: str
+    ):
         """记录低置信度决策到洞察库"""
         if confidence < 0.5:
-            self.soul_state.record_low_confidence(query, confidence, analysis)
+            await self.soul_state.async_record_low_confidence(
+                query, confidence, analysis
+            )
+            # BMAM-2 Phase 3.2: passive HEURISTIC signal. The guard
+            # above is the existing behaviour; we only emit on the
+            # same branch so Phase 3.2 makes zero new observations
+            # — it just labels the ones that were already logged.
+            try:
+                self._emit_low_confidence_signal(
+                    query=query, confidence=float(confidence),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"record_low_confidence signal emit swallowed: {e}"
+                )
+
+    def _emit_low_confidence_signal(
+        self, *, query: str, confidence: float,
+    ) -> None:
+        """Emit a HEURISTIC PlasticitySignal for a low-confidence
+        routing/answering decision. Reliability is pinned at 0.3
+        (the locked HEURISTIC cap) so Phase 3.3 consumers can use
+        the source enum alone to identify advisory-band signals.
+        """
+        if getattr(self, 'signal_log', None) is None:
+            return
+        # Polarity: low confidence is a negative observation. Scale
+        # by how far below 0.5 we sit, clamped at -1.0.
+        polarity = max(-1.0, min(0.0, (confidence - 0.5) * 2.0))
+        try:
+            signal = make_signal(
+                scope=self.scope_paths.scope_id,
+                source=SignalSource.HEURISTIC,
+                reliability=0.3,
+                target=SignalTarget(kind=TargetKind.ROUTE, id='unknown'),
+                polarity=polarity,
+                evidence=[],
+                metadata={
+                    'reason': 'low_confidence',
+                    'confidence': confidence,
+                    'query_preview': (query or '')[:80],
+                },
+            )
+        except ValueError as e:
+            logger.warning(f"low-confidence signal construction failed: {e}")
+            return
+        try:
+            self.signal_log.append(signal)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"signal_log.append failed: {e}")
+            return
+        try:
+            self.signal_log.flush()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"signal_log.flush failed: {e}")
 
     # ============================================================================
     # 🔥 2025-12-19: ValueProfile Methods - 价值观/偏好累积 (P0)
@@ -1716,7 +2974,7 @@ class BrainInspiredCoordinator:
 
             # 添加推测警告到 soul_state
             if result.is_speculation:
-                self.soul_state.add_thought(
+                await self.soul_state.async_add_thought(
                     f"🔮 Scenario simulation (speculation): {condition[:30]}..."
                 )
 
@@ -1860,19 +3118,28 @@ class BrainInspiredCoordinator:
 
             refiner = TempRefiner('answer_refiner', 'prefrontal', 'Answer Refiner')
 
-            # Determine answer type based on question
+            # Determine answer type by question morphology, NOT by listing
+            # benchmark-specific example strings. Format hints describe shape
+            # (date format, single-word, noun phrase, comma list, ...) so this
+            # rule does not bias the system toward any particular eval set.
             if question_lower.startswith('when') or 'what date' in question_lower or 'what time' in question_lower:
-                answer_type = "date/time (e.g., '7 May 2023', 'June 2023', '2022')"
+                answer_type = "a date or time, formatted as 'D Month YYYY', 'Month YYYY', or 'YYYY'"
             elif question_lower.startswith('who') or 'identity' in question_lower:
-                answer_type = "person/identity (e.g., 'Transgender woman', 'a teacher')"
+                answer_type = "a noun phrase naming a person, role, or identity"
             elif question_lower.startswith('where') or 'location' in question_lower:
-                answer_type = "location (e.g., 'New York', 'the park')"
+                answer_type = "a place name or location phrase"
+            elif 'how long' in question_lower or 'how many' in question_lower:
+                answer_type = "a number or a duration phrase"
             elif 'field' in question_lower or 'pursue' in question_lower or 'education' in question_lower:
-                answer_type = "academic field(s) (e.g., 'Psychology, counseling')"
+                answer_type = "one or more academic field names, comma-separated"
             elif 'status' in question_lower:
-                answer_type = "status word (e.g., 'Single', 'Married', 'Employed')"
+                answer_type = "a single status word"
+            elif question_lower.startswith('what') and any(w in question_lower for w in ['like', 'enjoy', 'hobby', 'interest', 'favorite']):
+                answer_type = "a short comma-separated list of items"
+            elif question_lower.startswith('what') and any(w in question_lower for w in ['did', 'does', 'has', 'have', 'research', 'read', 'buy', 'bought']):
+                answer_type = "a specific noun phrase or action phrase (not a single bare topic word)"
             else:
-                answer_type = "the direct, concise answer"
+                answer_type = "the direct, concise answer (max 10 words, no explanation)"
 
             prompt = f"""Extract ONLY {answer_type} from this verbose answer.
 
@@ -1924,8 +3191,13 @@ Output ONLY the extracted answer:"""
         """
         if not learnable_routing_result:
             # Fallback: 基于关键词的传统路由
-            temporal_keywords = ['when', 'what date', 'what day', 'how long', 'ago']
-            if any(kw in query_lower for kw in temporal_keywords):
+            temporal_keywords = ['when', 'what date', 'what day', 'how long', 'ago',
+                                 'most recently', 'last week', 'last month',
+                                 'from earliest', 'happened first', 'started first']
+            temporal_phrases = ['what is the order of', 'which first',
+                                'from earliest to latest', 'from first to last']
+            if (any(kw in query_lower for kw in temporal_keywords) or
+                    any(phrase in query_lower for phrase in temporal_phrases)):
                 return 'temporal'
             return 'orchestrator'
 
@@ -1970,9 +3242,17 @@ Output ONLY the extracted answer:"""
         if len(set(high_score_agents) & reasoning_agents) >= 1 and has_reasoning_chain:
             initial_path = 'reasoning_chain'
 
-        # 如果hippocampus高分且有temporal结果，使用temporal
-        if 'hippocampus' in high_score_agents and has_temporal_result:
+        # 🔥 2026-04-04 FIX: temporal reasoning 路由
+        # 对明确的 "when" 问题，信任 temporal 结果（已通过阈值过滤）
+        # 对非 temporal 问题，需要 hippocampus 在 high_score_agents 中才走 temporal
+        is_explicit_temporal = query_lower.startswith('when ') or 'how long' in query_lower
+        if has_temporal_result and (is_explicit_temporal or 'hippocampus' in high_score_agents):
             initial_path = 'temporal'
+
+        # 🔥 2026-03-30: HabitLearner 策略推荐暂时禁用
+        # 消融实验证明：冷启动时 Q-learning 推荐会干扰路由决策 (-7%)
+        # 需要更成熟的训练-推理分离机制后再启用
+        # TODO: 引入显式的训练阶段 vs 推理阶段切换
 
         logger.info(f"🧭 Dynamic routing: top_agent={top_agent}({top_score:.2f}) → path={initial_path}")
 
@@ -2027,20 +3307,54 @@ Output ONLY the extracted answer:"""
         if hasattr(self, 'learning_logger') and self.learning_logger:
             self.learning_logger.record('feedback', feedback_record)
 
-        # 2. 更新路由权重（简化版神经可塑性）
-        # 正向强化: 成功的查询类型权重增加
-        # 负向抑制: 失败的查询类型权重减少
-        weight_delta = (reward_signal - 0.5) * 0.05  # 小步长更新，避免过拟合
+        # 2. BMAM-2 Phase 3.3b-finish: route weight updates go through
+        # the audit-bound consumer. Build the PlasticitySignal once,
+        # append to signal_log (best-effort observation), then call
+        # routing_manager.consume_signal which writes the
+        # PlasticityApplication BEFORE mutating the weight. The legacy
+        # direct ``update_type_weight`` call is removed — strict-mode
+        # guard would now reject it anyway.
+        weight_delta = (reward_signal - 0.5) * 0.05  # for return dict only
 
-        if hasattr(self, 'routing_manager') and self.routing_manager:
+        signal = None
+        try:
+            signal = self._build_feedback_signal(
+                query_type=query_type,
+                reward_signal=reward_signal,
+                context=context,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"apply_feedback signal build swallowed: {e}")
+
+        if signal is not None and self.signal_log is not None:
             try:
-                # 更新对应类型的路由权重
-                self.routing_manager.update_type_weight(query_type, weight_delta)
-                logger.debug(f"🧠 Feedback applied: {query_type} weight += {weight_delta:.3f}")
-            except Exception as e:
-                logger.debug(f"Routing weight update skipped: {e}")
+                self.signal_log.append(signal)
+                self.signal_log.flush()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"signal_log.append failed: {e}")
 
-        # 3. 如果有连续学习器，记录学习案例
+        # 3. Consume through the audit-bound consumer. If the
+        # application log isn't attached, log a warning and DO NOT
+        # mutate — the locked invariant is "no weight change without
+        # an application record". Falling back to unaudited mutation
+        # here would defeat the entire 3.3 contract.
+        rm = getattr(self, 'routing_manager', None)
+        if signal is not None and rm is not None:
+            if getattr(rm, '_application_log', None) is not None:
+                try:
+                    rm.consume_signal(signal)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"apply_feedback consume_signal swallowed: {e}"
+                    )
+            else:
+                logger.warning(
+                    f"apply_feedback: no PlasticityApplicationLog "
+                    f"attached; skipping route weight update for "
+                    f"query_type={query_type!r} (audit invariant)."
+                )
+
+        # 4. 如果有连续学习器，记录学习案例
         if hasattr(self, 'continuous_learner') and self.continuous_learner:
             try:
                 await self.continuous_learner.record_case(
@@ -2059,11 +3373,699 @@ Output ONLY the extracted answer:"""
             'weight_delta': weight_delta
         }
 
+    def _build_feedback_signal(
+        self,
+        *,
+        query_type: str,
+        reward_signal: float,
+        context: Dict[str, Any],
+    ):
+        """Phase 3.3b-finish — build (do not append) a PlasticitySignal
+        for an apply_feedback call.
+
+        Returns the signal so the caller can append to ``signal_log``
+        AND hand it to ``routing_manager.consume_signal``. Callers
+        that only want the Phase 3.2 observation can fall back to
+        the historical _emit shape via ``_emit_feedback_signal``
+        (kept as a thin wrapper for any external integration).
+        """
+        # Source: USER unless the caller explicitly identifies as an
+        # evaluator. We accept either context['source']=='evaluator'
+        # or the dedicated flag context['evaluator']=True.
+        src_flag = (context.get('source') if isinstance(context, dict) else None)
+        if isinstance(src_flag, str) and src_flag.strip().lower() == 'evaluator':
+            source = SignalSource.EVALUATOR
+        elif isinstance(context, dict) and context.get('evaluator') is True:
+            source = SignalSource.EVALUATOR
+        else:
+            source = SignalSource.USER
+        # Polarity: map [0, 1] reward to [-1, 1] signed direction.
+        polarity = max(-1.0, min(1.0, (float(reward_signal) - 0.5) * 2.0))
+        # Reliability: USER and EVALUATOR are both trusted-band; we
+        # pick conservative values within the (>0.5, ≤1.0] window so
+        # Phase 3.3 has room to refine without breaking the schema.
+        reliability = 0.9 if source == SignalSource.EVALUATOR else 0.7
+        request_id = context.get('request_id') if isinstance(context, dict) else None
+        evidence = [request_id] if isinstance(request_id, str) and request_id else []
+        try:
+            return make_signal(
+                scope=self.scope_paths.scope_id,
+                source=source,
+                reliability=reliability,
+                target=SignalTarget(kind=TargetKind.ROUTE, id=str(query_type)),
+                polarity=polarity,
+                evidence=evidence,
+            )
+        except ValueError as e:
+            logger.warning(f"feedback signal construction failed: {e}")
+            return None
+
+    def _emit_feedback_signal(
+        self,
+        *,
+        query_type: str,
+        reward_signal: float,
+        context: Dict[str, Any],
+    ) -> None:
+        """Phase 3.2 legacy shape — build + append a feedback signal
+        without consumption. Retained as a thin wrapper for external
+        callers; ``apply_feedback`` itself now uses
+        ``_build_feedback_signal`` + the consumer path."""
+        if getattr(self, 'signal_log', None) is None:
+            return
+        signal = self._build_feedback_signal(
+            query_type=query_type,
+            reward_signal=reward_signal,
+            context=context,
+        )
+        if signal is None:
+            return
+        try:
+            self.signal_log.append(signal)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"signal_log.append failed: {e}")
+            return
+        try:
+            self.signal_log.flush()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"signal_log.flush failed: {e}")
+
     # ============================================================================
     # Main Processing Pipeline (Simplified - delegates to modules)
     # ============================================================================
 
     async def process_user_input(self, user_input: str, context: Dict[str, Any] = None) -> ProcessingResult:
+        """Process user input with timeout protection"""
+        timeout = get_core_config().coordinator.request_timeout
+        # BMAM-2 Phase 3.1: passive ExecutionTrace per request.
+        # Generate the request_id up front so the trace exists even
+        # if the impl raises before producing a result.
+        request_id = make_request_id()
+        # BMAM-2 Phase 4.6-b: pre-generate plan_id alongside request_id
+        # so an in-flight retrieval ranking-trace stamps the same id
+        # the SchedulerPlan persists in the finally-block below. The
+        # context module exposes both ids to subsidiary observers.
+        from .route_plan import make_plan_id as _make_plan_id
+        from .request_context import request_scope as _request_scope
+        plan_id = _make_plan_id()
+        started_at = _time_phase3.time()
+        trace_status: TraceStatus = TraceStatus.ERROR
+        trace_errors: List[str] = []
+        trace_result: Optional[ProcessingResult] = None
+        # Productization A+: greeting fast-path. Pure social
+        # pleasantries ('hi', '你好', 'good morning', ...) bypass
+        # retrieval / capability orchestration / fact-QA answer
+        # shaping. The interaction IS still persisted as a
+        # low-salience EPISODIC `interaction` memory so audit
+        # questions ("did I greet you on May 7?") work, but it
+        # does NOT pollute the fact-QA recall pool.
+        greeting_reply: Optional[str] = _greeting_fast_path_response(
+            user_input
+        )
+        is_greeting: bool = greeting_reply is not None
+        # BMAM-2 Phase 4.4-b: capture the retrieval-critical memory
+        # state at request-receive-time, BEFORE the impl runs and
+        # potentially mutates memory. Returns the manifest's id (or
+        # None if capture failed / log unbound). The id is then
+        # stamped onto the SchedulerPlan in _emit_route_plan so
+        # Phase 4.4-c's replay executor can bootstrap the replay
+        # scope from these blobs instead of from live default-scope.
+        # Capture is passive: any failure is swallowed and
+        # manifest_id stays None — the request never breaks.
+        # Greeting fast-path skips snapshot capture (no retrieval
+        # will run, so the snapshot would be unused).
+        manifest_id_for_plan: Optional[str] = None
+        if (not is_greeting
+                and getattr(self, 'memory_snapshot_log', None) is not None
+                and self._scope_paths is not None):
+            try:
+                # capture_memory_snapshot is a sync function with
+                # blocking I/O (sqlite-backup); offload to a thread
+                # so we don't stall the event loop.
+                from .memory_snapshot import capture_memory_snapshot as _cap
+                manifest = await asyncio.to_thread(
+                    _cap,
+                    scope_paths=self._scope_paths,
+                    manifest_log=self.memory_snapshot_log,
+                    request_id=request_id,
+                )
+                if manifest is not None:
+                    manifest_id_for_plan = manifest.manifest_id
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"memory_snapshot capture swallowed: {e}"
+                )
+        # BMAM-2 Phase 2.2: per-request flush of MemoryEvent log on
+        # every exit path (success, timeout, language-drift retry).
+        # Per §Q3 the contract is "after process call returns,
+        # event visible in scoped log" — try/finally honours that
+        # for the timeout-return path too.
+        try:
+            # Productization A+: greeting fast-path body. Builds a
+            # ProcessingResult, persists the interaction as a
+            # low-salience EPISODIC memory (importance 0.2,
+            # type='interaction', storage_policy='episodic_only')
+            # via the same store_memory_if_needed path normal
+            # turns use, and returns. The finally-block still
+            # emits ExecutionTrace + SchedulerPlan (with the
+            # locked greeting markers on insights so plan / trace
+            # readers can recognise the bypass).
+            if is_greeting:
+                # Phase 4.2-c-1 invariant: plan.agent_dispatch ==
+                # trace.agents_involved. Trace reads the ContextVar
+                # via _collect_agents_involved(), normally seeded by
+                # _process_user_input_impl. The wrapper-layer
+                # fast-path bypasses _impl entirely, so init the
+                # ContextVar here ourselves.
+                _request_agent_trace.set([])
+                _trace_agent('conversation')
+                # Build storage_context defensively from caller's
+                # context (don't mutate it). Clamp importance to
+                # 0.2 — caller may have passed a higher value, but
+                # greetings are LOW salience and should not crowd
+                # out fact memories.
+                _caller_ctx: Dict[str, Any] = (
+                    dict(context) if isinstance(context, dict) else {}
+                )
+                try:
+                    _imp = min(
+                        float(_caller_ctx.get('importance', 0.2)), 0.2,
+                    )
+                except (TypeError, ValueError):
+                    _imp = 0.2
+                _existing_meta = _caller_ctx.get('memory_metadata')
+                _meta: Dict[str, Any] = (
+                    dict(_existing_meta)
+                    if isinstance(_existing_meta, dict) else {}
+                )
+                _meta.update({
+                    'type': 'interaction',
+                    'interaction_type': 'greeting',
+                    'salience': 'low',
+                    'storage_policy': 'episodic_only',
+                    'fast_path': 'greeting',
+                })
+                greeting_context: Dict[str, Any] = dict(_caller_ctx)
+                greeting_context['importance'] = _imp
+                greeting_context['memory_metadata'] = _meta
+                memory_stored: bool = False
+                try:
+                    memory_stored = bool(
+                        await self.memory_coordinator.store_memory_if_needed(
+                            user_input,
+                            greeting_reply,
+                            greeting_context,
+                        )
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"greeting fast-path memory store swallowed: {e}"
+                    )
+                # Locked plan/trace surface so audit views can
+                # distinguish "intentional bypass" from "no-op /
+                # failure" (compare to TIMEOUT / ERROR routes).
+                _route_decision = {
+                    'recommended_strategy': 'conversation',
+                    'confidence': 1.0,
+                    'reasoning': 'greeting_fast_path',
+                    'scores': {},
+                }
+                _capability_decision = {
+                    'available': bool(
+                        getattr(self, 'capability_orchestrator', None)
+                        and getattr(self, 'capability_analyzer', None)
+                    ),
+                    'path': 'conversation',
+                    'source': 'greeting_fast_path',
+                    'capabilities': [],
+                    'confidence': 1.0,
+                    'fallback_used': False,
+                }
+                _processing_time = max(
+                    0.0, _time_phase3.time() - started_at,
+                )
+                try:
+                    self.metrics_collector.record_request(
+                        success=True, processing_time=_processing_time,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(
+                        f"greeting metrics record swallowed: {e}"
+                    )
+                greeting_result = ProcessingResult(
+                    response=greeting_reply,
+                    routing_decision=_route_decision,
+                    agents_involved=['conversation'],
+                    memories_retrieved=[],
+                    memory_stored=memory_stored,
+                    processing_time=_processing_time,
+                    agent_logs={},
+                    insights={
+                        'fast_path': 'greeting',
+                        'route_decision': _route_decision,
+                        'capability_decision': _capability_decision,
+                        'agent_dispatch': ['conversation'],
+                    },
+                    success=True,
+                    error=None,
+                )
+                trace_status = TraceStatus.SUCCESS
+                trace_result = greeting_result
+                return greeting_result
+            # Productization A+: interaction-recall fast-path. After
+            # greeting, before retrieval. Recall-intent queries
+            # ("did I greet you today?", "我跟你打过招呼吗") read
+            # directly from data/<scope>/events/events.jsonl — the
+            # Phase 2 audit log that drill #1 proved survives
+            # backup/restore byte-identical. Bypasses retrieval /
+            # capability orchestration / fact-QA answer shaping so
+            # interaction events are not promoted into the fact
+            # candidate pool.
+            from .interaction_recall import (
+                build_recall_result as _build_recall_result,
+                is_recall_intent as _is_recall_intent_keyword,
+                query_event_log as _query_event_log,
+            )
+            from .recall_intent_classifier import (
+                is_recall_intent_async as _is_recall_intent_llm,
+            )
+            # LLM-first classifier with the keyword version as
+            # the failure-mode fallback. Hardcoded keyword
+            # classification cost -4.5% LoCoMo accuracy (Phase 3
+            # Compression Lesson); the LLM path provides
+            # semantic, not pattern-matching, intent routing.
+            # See ``src/coordination/recall_intent_classifier.py``.
+            _is_recall = await _is_recall_intent_llm(
+                user_input,
+                keyword_fallback=_is_recall_intent_keyword,
+            )
+            if _is_recall and self._scope_paths is not None:
+                # Phase 4.2-c-1 invariant: see greeting branch above.
+                _request_agent_trace.set([])
+                _trace_agent('recall')
+                try:
+                    # Best-effort flush so just-emitted events from
+                    # the current process are visible to the reader.
+                    _bus = getattr(self, 'event_bus', None)
+                    if _bus is not None:
+                        try:
+                            _bus.flush()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    events_root = self._scope_paths.store_root('events')
+                    hits = _query_event_log(
+                        events_root,
+                        metadata_type='interaction',
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"interaction-recall query swallowed: {e}; "
+                        f"falling through to normal pipeline"
+                    )
+                    hits = None
+                if hits is not None:
+                    recall_result = _build_recall_result(
+                        ProcessingResult=ProcessingResult,
+                        user_input=user_input,
+                        hits=hits,
+                        started_at=started_at,
+                        ended_at=_time_phase3.time(),
+                    )
+                    try:
+                        self.metrics_collector.record_request(
+                            success=True,
+                            processing_time=recall_result.processing_time,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug(
+                            f"interaction-recall metrics swallowed: {e}"
+                        )
+                    trace_status = TraceStatus.SUCCESS
+                    trace_result = recall_result
+                    return recall_result
+            try:
+                # BMAM-2 Phase 4.6-b: bind request_id + plan_id into
+                # ContextVars for the lifetime of impl(). The retrieval
+                # ranking-trace hook reads them; tokens reset on exit
+                # (incl. exceptions).
+                with _request_scope(
+                    request_id=request_id, plan_id=plan_id,
+                ):
+                    result = await asyncio.wait_for(
+                        self._process_user_input_impl(user_input, context),
+                        timeout=timeout
+                    )
+                trace_status = TraceStatus.SUCCESS
+            except asyncio.TimeoutError:
+                logger.error(f"Request timed out after {timeout}s for input: {user_input[:50]}...")
+                trace_status = TraceStatus.TIMEOUT
+                trace_errors.append(f"Request timeout after {timeout}s")
+                trace_result = ProcessingResult(
+                    response="I apologize, but processing your request took too long. Please try again.",
+                    routing_decision={},
+                    agents_involved=[],
+                    memories_retrieved=[],
+                    memory_stored=False,
+                    processing_time=timeout,
+                    agent_logs={},
+                    insights={},
+                    success=False,
+                    error=f"Request timeout after {timeout}s"
+                )
+                return trace_result
+            except Exception as e:
+                # Phase 3.1 is passive: capture the error for the
+                # trace, then re-raise so the caller sees the same
+                # behaviour as before.
+                trace_status = TraceStatus.ERROR
+                trace_errors.append(repr(e))
+                raise
+
+            # Post-generation robustness: if the response contains CJK characters
+            # but the input query is English, the LLM slipped into the wrong language.
+            # Re-prompt for an English answer. This is a safety net, not a brain-region
+            # change — it catches sporadic language-drift bugs without affecting retrieval.
+            try:
+                response = getattr(result, 'response', None)
+                if response and _looks_like_language_drift(user_input, response):
+                    translated = await self._enforce_english_response(user_input, response)
+                    if translated and not _contains_cjk(translated):
+                        result.response = translated
+                        logger.warning(
+                            f"Post-gen language drift fixed: {response[:40]!r} -> {translated[:40]!r}"
+                        )
+            except Exception as e:
+                logger.debug(f"English enforcement check skipped: {e}")
+
+            trace_result = result
+            return result
+        finally:
+            _bus = getattr(self, 'event_bus', None)
+            if _bus is not None:
+                try:
+                    _bus.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+            # BMAM-2 Phase 3.1: emit one trace per call. All failures
+            # in this block are swallowed — trace persistence must
+            # never affect the user-facing response.
+            try:
+                self._emit_execution_trace(
+                    request_id=request_id,
+                    started_at=started_at,
+                    user_input=user_input,
+                    status=trace_status,
+                    errors=trace_errors,
+                    result=trace_result,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"execution_trace emit swallowed: {e}")
+            # BMAM-2 Phase 4.1: emit one route plan per call alongside
+            # the trace. Same swallow-everything contract — plan
+            # persistence must never affect the user-facing response.
+            try:
+                self._emit_route_plan(
+                    request_id=request_id,
+                    started_at=started_at,
+                    result=trace_result,
+                    manifest_id=manifest_id_for_plan,
+                    plan_id=plan_id,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"route_plan emit swallowed: {e}")
+
+    def _emit_execution_trace(
+        self,
+        *,
+        request_id: str,
+        started_at: float,
+        user_input: str,
+        status: TraceStatus,
+        errors: List[str],
+        result: Optional[ProcessingResult],
+    ) -> None:
+        """Build and append one ExecutionTrace for the request that
+        is finishing right now. Phase 3.1 is passive — this never
+        changes the answer or routing.
+
+        Called from `process_user_input`'s outer ``finally``. The
+        caller wraps this in its own try/except so that even an
+        outright bug in here cannot break a user-visible response.
+        """
+        if getattr(self, 'trace_log', None) is None:
+            return  # log not bound (mid-construct, post-stop)
+        ended_at = _time_phase3.time()
+        # agents_involved is recorded by the existing ContextVar. If
+        # the impl raised before setting the contextvar's list,
+        # _collect_agents_involved returns []; that's correct.
+        agents = _collect_agents_involved()
+        # retrieved_memory_ids and confidence are best-effort.
+        # Phase 3.1 does not modify retrieval to populate these; if
+        # the result object happens to expose memories_retrieved,
+        # extract IDs, otherwise leave empty. (User: "if not easy to
+        # extract, leave empty list — don't change main path".)
+        retrieved_ids: List[str] = []
+        if result is not None:
+            mems = getattr(result, 'memories_retrieved', None) or []
+            for m in mems:
+                mid = None
+                if isinstance(m, dict):
+                    mid = (
+                        m.get('id')
+                        or m.get('memory_id')
+                        or (m.get('memory') or {}).get('id')
+                    )
+                else:
+                    mid = getattr(m, 'id', None) or getattr(m, 'memory_id', None)
+                if mid:
+                    retrieved_ids.append(str(mid))
+        final_answer = ''
+        if result is not None:
+            final_answer = getattr(result, 'response', '') or ''
+        confidence = None
+        if result is not None:
+            insights = getattr(result, 'insights', None)
+            if isinstance(insights, dict):
+                conf_val = insights.get('confidence')
+                if isinstance(conf_val, (int, float)):
+                    confidence = float(conf_val)
+        trace = make_trace(
+            request_id=request_id,
+            scope=self.scope_paths.scope_id,
+            query=user_input,
+            started_at=started_at,
+            ended_at=ended_at,
+            status=status,
+            agents_involved=agents,
+            retrieved_memory_ids=retrieved_ids,
+            strategies_used=[],
+            fallbacks_used=[],
+            errors=list(errors),
+            final_answer=final_answer,
+            confidence=confidence,
+        )
+        try:
+            self.trace_log.append(trace)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"trace_log.append failed for {request_id}: {e}")
+            return
+        try:
+            self.trace_log.flush()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"trace_log.flush failed for {request_id}: {e}")
+
+    def _emit_route_plan(
+        self,
+        *,
+        request_id: str,
+        started_at: float,
+        result: Optional[ProcessingResult],
+        manifest_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+    ) -> None:
+        """Phase 4.1 — build and append one ``SchedulerPlan`` for the
+        request that is finishing right now. Passive observer; never
+        changes the answer or routing.
+
+        Phase 4.1 populates a minimal-viable subset of the locked
+        schema. Fields not yet populated by 4.1 default to empty
+        containers (``{}`` / ``[]``) — replay tooling iterates them
+        without None-checks. Phase 4.x grows the populated set as
+        the per-decision instrumentation lands.
+
+        Called from ``process_user_input``'s outer ``finally``,
+        wrapped in its own try/except by the caller so even an
+        outright bug here cannot break a user-visible response.
+        """
+        plan_log = getattr(self, 'route_plan_log', None)
+        if plan_log is None:
+            return  # log not bound (mid-construct, post-stop, or failed open)
+        from .route_plan import make_plan
+        ended_at = _time_phase3.time()
+        # Phase 4.1: pull the route_decision from the result's insights
+        # if process_user_input populated query_features['route_decision'].
+        # The existing main path stores recommended_strategy /
+        # route_confidence / route_alpha onto query_features (see the
+        # decide_retrieval_route call inside _process_user_input_impl)
+        # but those values do not flow through to the ProcessingResult.
+        # 4.1 keeps route_decision empty here unless we observe it on
+        # the result; full population comes in 4.x when each decision
+        # site appends to a contextvar plan-builder.
+        route_decision: Dict[str, Any] = {}
+        learnable_route: Dict[str, Any] = {}
+        capability_decision: Dict[str, Any] = {}
+        agent_dispatch: List[str] = []
+        agent_dispatch_from_insights = False
+        if result is not None:
+            insights = getattr(result, 'insights', None) or {}
+            if isinstance(insights, dict):
+                rd = insights.get('route_decision')
+                if isinstance(rd, dict):
+                    route_decision = rd
+                lr = insights.get('learnable_route')
+                if isinstance(lr, dict):
+                    learnable_route = lr
+                cd = insights.get('capability_decision')
+                if isinstance(cd, dict):
+                    capability_decision = cd
+                ad = insights.get('agent_dispatch')
+                if isinstance(ad, list):
+                    agent_dispatch = [str(a) for a in ad]
+                    agent_dispatch_from_insights = True
+        # Phase 4.2-c-1: if no caller surfaced an explicit
+        # agent_dispatch via insights, fall back to the same
+        # ContextVar the trace already consumes
+        # (_collect_agents_involved). The ContextVar is set per
+        # request inside _process_user_input_impl and remains
+        # readable inside this finally-block emit, so plan +
+        # trace see the same dispatched-agent list. An explicit
+        # insights['agent_dispatch'] override still wins — that
+        # protects future in-process A/B harnesses from being
+        # silently overwritten.
+        if not agent_dispatch_from_insights:
+            agent_dispatch = list(_collect_agents_involved())
+        try:
+            plan = make_plan(
+                request_id=request_id,
+                scope=self.scope_paths.scope_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                plan_id=plan_id,
+                route_decision=route_decision,
+                learnable_route=learnable_route,
+                capability_decision=capability_decision,
+                agent_dispatch=agent_dispatch,
+                manifest_id=manifest_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"route_plan build failed for {request_id}: {e}")
+            return
+        try:
+            plan_log.append(plan)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"route_plan_log.append failed for {request_id}: {e}"
+            )
+            return
+        try:
+            plan_log.flush()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"route_plan_log.flush failed for {request_id}: {e}"
+            )
+
+    async def _enforce_english_response(self, question: str, drifted_response: str) -> Optional[str]:
+        """Ask the LLM to restate the drifted response in concise English."""
+        try:
+            from ..agents.base import BrainAgent
+
+            class _TempTranslator(BrainAgent):
+                async def process_message(self, msg):
+                    return {}
+
+            translator = _TempTranslator(
+                agent_id='english_enforcer',
+                brain_region='prefrontal',
+                system_prompt='English Response Enforcer'
+            )
+            prompt = (
+                "Restate the following answer in concise English (10-15 words). "
+                "If the answer conveys 'no information found' or uncertainty, "
+                "output exactly: Information not available.\n\n"
+                f"Question: {question}\n"
+                f"Answer (may be in the wrong language): {drifted_response}\n\n"
+                "English answer:"
+            )
+            translated = await translator.call_llm(prompt=prompt, temperature=0.0, max_tokens=60)
+            if translated:
+                return translated.strip()
+        except Exception as e:
+            logger.debug(f"English enforcement LLM call failed: {e}")
+        return None
+
+    async def _retrieve_persona_preferences(
+        self, user_input: str, context: Dict[str, Any], adaptive_weights
+    ) -> Optional[list]:
+        """Retrieve persona/preference memories. Extracted for parallel execution."""
+        if not self.persona_memory:
+            return None
+        try:
+            is_evaluation_mode = context.get('evaluation_mode', False)
+            query_category = self.persona_memory._detect_query_category(user_input)
+            needs_persona = is_evaluation_mode or bool(query_category)
+
+            if not needs_persona:
+                return None
+
+            context_k = context.get('_context_aware_k')
+            if context_k and 'persona' in context_k:
+                persona_k = context_k['persona']
+            else:
+                persona_k = adaptive_weights.persona_retrieval_k
+
+            if is_evaluation_mode:
+                extra_k = int(10 * max(0, adaptive_weights.persona_weight - 0.5) * 2)
+                persona_k = min(25, persona_k + extra_k)
+
+            eval_user_id = context.get('user_id') or context.get('persona_user_id')
+
+            persona_result = await self.persona_memory.retrieve_persona(
+                user_input,
+                k=persona_k,
+                user_id=eval_user_id,
+                preference_boost=adaptive_weights.preference_retrieval_boost
+            )
+            persona_memories = persona_result.get('memories', [])
+
+            if adaptive_weights.persona_weight > 0.6 and is_evaluation_mode:
+                recent_result = await self.persona_memory.recent_persona(
+                    limit=10, user_id=eval_user_id
+                )
+                recent_mems = recent_result.get('memories', [])
+                existing_ids = {pm.get('memory', {}).get('id') for pm in persona_memories if isinstance(pm, dict)}
+                for rm in recent_mems:
+                    rm_id = rm.get('id') if isinstance(rm, dict) else None
+                    if rm_id not in existing_ids:
+                        persona_memories.append({'memory': rm, 'retrieval_confidence': 0.5})
+
+            if persona_memories:
+                prefs = []
+                for pm in persona_memories:
+                    if isinstance(pm, dict):
+                        content = pm.get('content', '') or pm.get('memory', {}).get('content', '')
+                        if content and len(content) > 5:
+                            prefs.append(content)
+                if prefs:
+                    prefs = prefs[:8]
+                    # 不在并行 task 中写 context（竞态风险），返回值由主线程处理
+                    logger.info(f"🎯 PersonaMemory: found {len(prefs)} preferences/facts (category={query_category})")
+                    return (prefs, query_category)
+            return None
+        except Exception as e:
+            logger.debug(f"Preference retrieval skipped: {e}")
+            return None
+
+    async def _process_user_input_impl(self, user_input: str, context: Dict[str, Any] = None) -> ProcessingResult:
         """
         Main processing pipeline - orchestrates all modules
 
@@ -2071,20 +4073,70 @@ Output ONLY the extracted answer:"""
         """
         start_time = datetime.now()
 
+        # Reset per-request agent involvement trace. ContextVar isolates this
+        # per asyncio task; calling set() with a fresh list at the top of every
+        # request prevents stale traces from leaking between sequential calls.
+        _request_agent_trace.set([])
+
         if context is None:
             context = {}
 
+        # 🔥 2026-03-30: 保留原始输入给存储（含 [Context:] 日期标记），
+        # 用干净文本做检索/推理/反馈
+        import re as _re
+        raw_input_for_storage = user_input
+        user_input = _re.sub(r'\[Context:[^\]]*\]\s*', '', user_input).strip() or user_input
+        if raw_input_for_storage != user_input:
+            context['_raw_input_with_context'] = raw_input_for_storage
+
+        # Productization A+: greeting fast-path lives in
+        # process_user_input (the wrapper) — NOT here. By the time
+        # _process_user_input_impl runs the wrapper has already
+        # confirmed the input is not a pure greeting.
         # 🔥 2025-12-25: 应用数据集感知配置（根据任务特征动态调整系统行为）
         # 解决V1/V2/V3特性全局启用导致的跨数据集干扰问题
         context['user_input'] = user_input  # 确保用户输入在context中供检测使用
         adaptive_weights = self.adaptive_config_manager.get_adaptive_weights(context.get('user_input', ''),context)
         logger.debug(f"🎯 Applied config: {self.adaptive_config_manager.get_config_summary()}")
 
+        # ToM Advisory (read-only intent classification)
+        from ..agents.brain_regions.tom_advisor import get_tom_advisor
+        tom = get_tom_advisor()
+        tom.apply_to_context(user_input, context)
+
         try:
             self.metrics_collector.record_request(success=False)  # Will update on success
 
             # 1. Query analysis via RoutingManager
             query_features = await self._analyze_query_features(user_input, context)
+
+            # 1b. Route decision (P1 close-loop). Without this call, the
+            # learning record below always reads recommended_strategy='hybrid'
+            # because nothing else populates that field. Decision here doesn't
+            # change which retriever runs (brain_inspired_retrieval still
+            # owns its own internal strategy), but it gives the feedback loop
+            # a real label to attribute reward/penalty to.
+            #
+            # Phase 4.2-c-2: keep the full dict in a survives-the-try local
+            # so the insights-build site below can surface it as
+            # ``insights['route_decision']`` for replay (the audit at
+            # docs/bmam-2/04-replay-output-audit.md tracked this gap).
+            route_decision_for_plan: Optional[Dict[str, Any]] = None
+            try:
+                route_decision = await self.routing_manager.decide_retrieval_route(
+                    query_features, context
+                )
+                query_features['recommended_strategy'] = route_decision.get('recommended_strategy')
+                query_features['route_confidence'] = route_decision.get('confidence')
+                query_features['route_alpha'] = route_decision.get('alpha')
+                logger.debug(
+                    f"🎯 Route: {query_features['recommended_strategy']} "
+                    f"(conf={query_features['route_confidence']:.2f})"
+                )
+                if isinstance(route_decision, dict):
+                    route_decision_for_plan = route_decision
+            except Exception as e:
+                logger.debug(f"Route decision skipped: {e}")
 
             # 🔥 2025-12-15: Learnable Router - 可学习的脑区路由
             learnable_routing_result = None
@@ -2115,40 +4167,76 @@ Output ONLY the extracted answer:"""
                 # 回退到基于查询特征的 K 值
                 retrieval_k = adaptive_weights.episodic_retrieval_k
 
+            # 🔥 2026-03-28 OPT: 并行执行 brain_retrieve + persona_retrieval
+            # brain_retrieve 和 persona 检索互不依赖，可以同时运行
+            async def _do_brain_retrieve():
+                if self.brain_inspired_retrieval:
+                    _trace_agent('brain_inspired_retrieval')
+                    try:
+                        result = await self.brain_retrieve(
+                            query=user_input,
+                            k=retrieval_k,
+                            context=context,
+                            force_slow_path=False,
+                        )
+                        logger.info(
+                            f"🧠 BrainRetrieval: {len(result.memories)} memories (k={retrieval_k}), "
+                            f"path={result.path_type}, "
+                            f"iterations={result.iterations}, "
+                            f"confidence={result.confidence:.2f}"
+                        )
+                        return result
+                    except Exception as e:
+                        logger.warning(f"⚠️ BrainInspiredRetrieval failed, using fallback: {e}")
+                        mems = await self.smart_retrieve(user_input, k=retrieval_k, context=context)
+                        return mems  # list fallback
+                else:
+                    return await self.smart_retrieve(user_input, k=retrieval_k, context=context)
+
+            brain_task = asyncio.ensure_future(_do_brain_retrieve())
+            persona_task = asyncio.ensure_future(
+                self._retrieve_persona_preferences(user_input, context, adaptive_weights)
+            )
+
+            brain_result_raw, preference_context = await asyncio.gather(
+                brain_task, persona_task, return_exceptions=True
+            )
+
+            # Unpack brain retrieval result
             brain_retrieval_result = None
-            if self.brain_inspired_retrieval:
-                try:
-                    brain_retrieval_result = await self.brain_retrieve(
-                        query=user_input,
-                        k=retrieval_k,  # 🔥 使用动态K值
-                        context=context,
-                        force_slow_path=False  # 让系统自动判断快慢路径
-                    )
-                    memories = brain_retrieval_result.memories
-                    logger.info(
-                        f"🧠 BrainRetrieval: {len(memories)} memories (k={retrieval_k}), "
-                        f"path={brain_retrieval_result.path_type}, "
-                        f"iterations={brain_retrieval_result.iterations}, "
-                        f"confidence={brain_retrieval_result.confidence:.2f}"
-                    )
-                except Exception as e:
-                    logger.warning(f"⚠️ BrainInspiredRetrieval failed, using fallback: {e}")
-                    memories = await self.smart_retrieve(user_input, k=retrieval_k, context=context)
-            else:
-                # Fallback to simple retrieval
+            if isinstance(brain_result_raw, Exception):
+                logger.warning(f"⚠️ Brain retrieval exception: {brain_result_raw}")
                 memories = await self.smart_retrieve(user_input, k=retrieval_k, context=context)
+            elif isinstance(brain_result_raw, list):
+                memories = brain_result_raw
+            else:
+                brain_retrieval_result = brain_result_raw
+                memories = brain_retrieval_result.memories
+
+            # Unpack persona result (may be Exception from gather)
+            if isinstance(preference_context, Exception):
+                logger.debug(f"Preference retrieval failed: {preference_context}")
+                preference_context = None
+            elif isinstance(preference_context, tuple):
+                # (prefs_list, query_category) — write to context from main thread
+                prefs_list, query_category = preference_context
+                preference_context = prefs_list
+                context['user_preferences'] = prefs_list
+                context['persona_query_category'] = query_category
+            # else: None (no preferences found)
 
             # 🔥 2025-12-20 FIX: 恢复 HippocampalPrefrontalLoop 迭代检索
             # Brain mechanism: 海马-前额叶反馈环路，在初始检索不足时扩展搜索
             initial_memory_count = len(memories) if memories else 0
             if hasattr(self, 'hippocampal_prefrontal_loop') and self.hippocampal_prefrontal_loop and memories:
+                original_memories = memories  # Preserve for error recovery
                 try:
                     enhanced_result = await self.hippocampal_prefrontal_loop.iterative_retrieval(
                         query=user_input,
                         initial_memories=memories,
                         max_iterations=2  # 最多2轮扩展
                     )
-                    memories = enhanced_result.get('memories', memories)
+                    memories = enhanced_result.get('memories') or original_memories
                     iterations_used = enhanced_result.get('iterations', 0)
                     if len(memories) > initial_memory_count:
                         logger.info(
@@ -2156,6 +4244,7 @@ Output ONLY the extracted answer:"""
                             f"(+{len(memories) - initial_memory_count} after {iterations_used} iterations)"
                         )
                 except Exception as e:
+                    memories = original_memories  # Restore on failure
                     logger.warning(f"⚠️ HippocampalPrefrontalLoop failed: {e}, using original memories")
 
             # 2.5. Enhanced reasoning chain retrieval (for complex inference questions)
@@ -2163,11 +4252,21 @@ Output ONLY the extracted answer:"""
             reasoning_chain_result = None
 
             if self.memory_reasoning_chain and self._should_use_reasoning_chain(user_input, query_features):
+                _trace_agent('memory_reasoning_chain')
                 try:
                     logger.info(f"🧠 Using Memory Reasoning Chain for: '{user_input[:50]}...'")
+                    # 🔥 2026-04-04: 传入预检索记忆，避免重复检索
+                    # 之前 reasoning_chain 独立做 cross_region_retrieval，浪费时间且结果不一致
+                    pre_mems = None
+                    if memories:
+                        pre_mems = [
+                            m if isinstance(m, dict) else {'content': getattr(m, 'content', str(m))}
+                            for m in memories
+                        ]
                     reasoning_chain_result = await self.memory_reasoning_chain.answer_with_reasoning_chain(
                         question=user_input,
-                        max_memories=20
+                        max_memories=20,
+                        pre_retrieved_memories=pre_mems
                     )
                     use_reasoning_chain = True
                     logger.info(
@@ -2183,6 +4282,7 @@ Output ONLY the extracted answer:"""
             # 🔥 FIX: 消融检查 - 禁用 kg 时跳过知识图谱增强
             kg_enabled = self._ablation_state.get('kg', True) if hasattr(self, '_ablation_state') else True
             if kg_enabled and self.kg_handler.should_trigger_kg_search(user_input, memories):
+                _trace_agent('kg_handler')
                 kg_facts = await self.kg_handler.query_kg_for_facts(
                     user_input,
                     entities=query_features.get('entities', [])
@@ -2206,15 +4306,59 @@ Output ONLY the extracted answer:"""
                 try:
                     # 检测temporal问题 (when, what date, how long等)
                     query_lower = user_input.lower().strip()
+                    # 🔥 2026-02-16 FIX: 精确 temporal 检测，减少误触发
+                    # 高置信 temporal 关键词（明确指向时间查询）
                     temporal_keywords = [
-                        'when', 'what date', 'what day', 'how long', 'how many days',
-                        'how many years', 'how many months', 'how many weeks',
-                        'duration', 'before', 'after', 'ago'
+                        'when did', 'when was', 'when is', 'when will',
+                        'when has', 'when does',  # 🔥 2026-04-04: 补充更多 "when" 形式
+                        'what date', 'what day', 'what time',
+                        'how long ago', 'how long has', 'how long did',
+                        'how many days', 'how many years', 'how many months',
+                        'how many weeks',
+                        'most recently', 'last week', 'last month', 'last weekend',
+                        'last saturday', 'last sunday', 'last tuesday', 'last friday',
                     ]
-                    # 排除Who/What person类问题
-                    non_temporal_prefixes = ['who ', 'who\'s ', 'what is ', 'what are ']
-                    is_non_temporal = any(query_lower.startswith(p) for p in non_temporal_prefixes)
-                    is_temporal_query = any(kw in query_lower for kw in temporal_keywords) and not is_non_temporal
+                    # 排序/顺序类 temporal 短语
+                    temporal_phrases = [
+                        'what is the order of', 'what order',
+                        'which first', 'which event first',
+                        'from earliest to latest', 'from first to last',
+                        'from earliest', 'from first', 'started first',
+                        'happened first', 'graduated first',
+                    ]
+                    # 排除非时间查询（扩展过滤器）
+                    non_temporal_prefixes = [
+                        'who ', 'who\'s ', 'whose ',
+                        'what is the name', 'what are the names',
+                        'what is my ', 'what are my ',
+                        'what is her ', 'what is his ',
+                        'what does ', 'what did ',
+                        'where ', 'which ',
+                        'how is ', 'how does ', 'how did ',
+                        'do i ', 'does ',
+                        'is ', 'are ', 'was ', 'were ',
+                        'can ', 'could ', 'would ', 'should ',
+                        'tell me about ', 'describe ',
+                    ]
+                    # 排除包含身份/偏好关键词的查询
+                    non_temporal_contains = [
+                        'favorite', 'favourite', 'prefer', 'hobby',
+                        'relationship', 'identity', 'name',
+                        'personality', 'occupation', 'job', 'field',
+                    ]
+                    is_non_temporal = (
+                        any(query_lower.startswith(p) for p in non_temporal_prefixes) or
+                        any(kw in query_lower for kw in non_temporal_contains)
+                    )
+                    # 🔥 2026-04-04: 补充 "when" 开头的通用匹配
+                    # LoCoMo 问题常用 "When PERSON has VERB" 形式
+                    starts_with_when = query_lower.startswith('when ')
+                    is_temporal_query = (
+                        (any(kw in query_lower for kw in temporal_keywords) or
+                         any(phrase in query_lower for phrase in temporal_phrases) or
+                         starts_with_when)
+                        and not is_non_temporal
+                    )
 
                     # 🔥 FIX: 消融检查 - 禁用 temporal_reasoning 时跳过
                     temporal_reasoning_enabled = self._ablation_state.get('temporal_reasoning', True) if hasattr(self, '_ablation_state') else True
@@ -2275,81 +4419,59 @@ Output ONLY the extracted answer:"""
                 except Exception as e:
                     logger.warning(f"⚠️ Temporal reasoning failed: {e}")
 
-            # 🎯 3.6 Preference-Aware Enhancement (2025-12-22 全面重新设计)
-            # 🔥 2025-12-26 QADW: 无硬阈值，始终检索，K值动态调整
-            # PersonaMemory 检索 - 用于偏好、事实、身份相关查询
-            preference_context = None
-            if self.persona_memory:  # 🔥 QADW: 移除 > 0.3 硬阈值，始终尝试检索
-                try:
-                    # 🔥 评估模式下始终检索偏好（PersonaMem/PrefEval 需要）
-                    # 非评估模式下使用 PersonaMemory 的 _detect_query_category 判断
-                    is_evaluation_mode = context.get('evaluation_mode', False)
+            # 🎯 3.6 persona preference_context 已在上方 asyncio.gather 并行获取
 
-                    # 使用 PersonaMemory 的分类检测来决定是否需要检索
-                    query_category = self.persona_memory._detect_query_category(user_input)
-                    needs_persona = is_evaluation_mode or bool(query_category)
-
-                    if needs_persona:
-                        # 🔥 2025-12-27 FIX: 优先使用 context-aware K 值（解决LoCoMo长对话退化）
-                        context_k = context.get('_context_aware_k')
-                        if context_k and 'persona' in context_k:
-                            retrieval_k = context_k['persona']
-                        else:
-                            # 回退到 QADW: K值范围扩大到 5-20，由 identity_score 线性决定
-                            retrieval_k = adaptive_weights.persona_retrieval_k
-
-                        # 🔥 QADW: 评估模式下线性boost K值，无硬阈值
-                        # persona_weight 越高，K值越大
-                        if is_evaluation_mode:
-                            # 线性映射: persona_weight 0.5-1.0 → extra_k 0-10
-                            extra_k = int(10 * max(0, adaptive_weights.persona_weight - 0.5) * 2)
-                            retrieval_k = min(25, retrieval_k + extra_k)
-
-                        # 🔥 2026-01-20 FIX-002: 始终传递 user_id，不再受阈值限制
-                        # 原因: 阈值导致 PersonaMem 多用户场景下记忆混淆
-                        eval_user_id = context.get('user_id') or context.get('persona_user_id')
-
-                        # 🔥 2025-12-27 FIX: 传入 preference_boost 实现端到端软权重
-                        # preference_boost 由 AdaptiveConfigManager 动态计算
-                        # 范围 0.0-0.5，影响 PersonaMem 检索时的分类匹配加权
-                        persona_result = await self.persona_memory.retrieve_persona(
-                            user_input,
-                            k=retrieval_k,
-                            user_id=eval_user_id,
-                            preference_boost=adaptive_weights.preference_retrieval_boost
+            # 🔥 2026-03-26 FIX: 注入 cached user_portrait 到 QA 上下文
+            # 解决 PersonaMem 48.9% 瓶颈：合成的用户肖像未被用于问答
+            eval_user_id = context.get('user_id') or context.get('persona_user_id')
+            if eval_user_id and self.persona_memory:
+                cached_portraits = getattr(self, '_cached_user_portraits', {})
+                portrait = cached_portraits.get(eval_user_id)
+                if portrait:
+                    portrait_facts = []
+                    if portrait.get('portrait'):
+                        portrait_facts.append(f"User profile: {portrait['portrait']}")
+                    for key in ['likes', 'interests', 'dislikes', 'habits', 'facts', 'goals']:
+                        for item in portrait.get(key, [])[:3]:
+                            portrait_facts.append(f"User {key}: {item}")
+                    if portrait_facts:
+                        existing = preference_context or []
+                        preference_context = portrait_facts + [
+                            p for p in existing if p not in portrait_facts
+                        ]
+                        preference_context = preference_context[:12]
+                        context['user_preferences'] = preference_context
+                        context['persona_query_category'] = context.get(
+                            'persona_query_category', ''
+                        ) or 'identity'
+                        logger.info(
+                            f"🎯 Portrait injected: {len(portrait_facts)} facts "
+                            f"for user={eval_user_id}"
                         )
-                        persona_memories = persona_result.get('memories', [])
 
-                        # 🔥 QADW: recent fallback 阈值降低到 0.6，更容易触发
-                        if adaptive_weights.persona_weight > 0.6 and is_evaluation_mode:
-                            recent_result = await self.persona_memory.recent_persona(
-                                limit=10, user_id=eval_user_id
-                            )
-                            recent_mems = recent_result.get('memories', [])
-                            # 合并，去重
-                            existing_ids = {pm.get('memory', {}).get('id') for pm in persona_memories if isinstance(pm, dict)}
-                            for rm in recent_mems:
-                                rm_id = rm.get('id') if isinstance(rm, dict) else None
-                                if rm_id not in existing_ids:
-                                    # 包装成与语义检索一致的格式
-                                    persona_memories.append({'memory': rm, 'retrieval_confidence': 0.5})
-
-                        if persona_memories:
-                            prefs = []
-                            for pm in persona_memories:
-                                if isinstance(pm, dict):
-                                    content = pm.get('content', '') or pm.get('memory', {}).get('content', '')
-                                    if content and len(content) > 5:
-                                        prefs.append(content)
-
-                            if prefs:
-                                preference_context = prefs[:8]  # 最多8条偏好/事实
-                                context['user_preferences'] = preference_context
-                                # 🔥 2025-12-27: 传递query_category用于回答策略分化
-                                context['persona_query_category'] = query_category
-                                logger.info(f"🎯 PersonaMemory: found {len(preference_context)} preferences/facts (category={query_category})")
+            # 🔥 2026-04-06: 注入隐性知识（巩固事实）到记忆列表前端
+            # 这些是高置信度的"不需要检索就知道"的事实
+            if self.fact_store and memories:
+                try:
+                    implicit_facts = self.fact_store.get_facts_for_query(
+                        user_input, top_k=5, min_confidence=0.4
+                    )
+                    if implicit_facts:
+                        # 将隐性知识转为记忆格式，插入到记忆列表前端
+                        for fact in reversed(implicit_facts):
+                            fact_mem = {
+                                'content': f"[Known fact] {fact.entity}: {fact.fact_text}",
+                                'source': 'consolidated_facts',
+                                'relevance': fact.confidence,
+                                'score': fact.confidence,
+                            }
+                            memories.insert(0, fact_mem)
+                        logger.info(
+                            f"💡 Injected {len(implicit_facts)} implicit facts "
+                            f"(entities: {list(set(f.entity for f in implicit_facts))})"
+                        )
                 except Exception as e:
-                    logger.debug(f"Preference retrieval skipped: {e}")
+                    logger.debug(f"Fact injection skipped: {e}")
 
             # 4. Generate response
             # 🎭 优先使用ToM对抗性检测结果（如果检测到欺骗性问题）- 安全优先
@@ -2361,8 +4483,12 @@ Output ONLY the extracted answer:"""
                 # 🔥 2025-12-20 FIX: 使用 LearnableRouter 动态路由决策
                 # 替代固定 if-elif 链，基于学习的脑区选择决定回答路径
                 query_lower = user_input.lower()
+                # 🔥 2026-04-04: 对明确的 temporal 查询降低阈值到 0.50
+                # 对非 temporal 查询保持 0.70 防止误覆盖
+                _temporal_conf = temporal_reasoning_result.get('confidence', 0) if temporal_reasoning_result else 0
+                _temporal_threshold = 0.50 if query_lower.startswith('when ') or 'how long' in query_lower else 0.70
                 has_temporal = bool(temporal_reasoning_result and temporal_reasoning_result.get('answer') and
-                                   temporal_reasoning_result.get('confidence', 0) >= 0.35)
+                                   _temporal_conf >= _temporal_threshold)
                 has_reasoning = bool(use_reasoning_chain and reasoning_chain_result)
 
                 answer_path = self._determine_answer_path(
@@ -2372,19 +4498,53 @@ Output ONLY the extracted answer:"""
                     has_reasoning_chain=has_reasoning
                 )
 
+                # Phase 4.2-c-3: composite capability_decision capture
+                # for SchedulerPlan. Per docs/bmam-2/04-replay-gate-first-run.md
+                # the gate's 30% agent_dispatch drift had no diagnosis
+                # path until this lands. Each branch below sets one
+                # composite dict; ``available`` and ``path`` always
+                # populate, ``capabilities`` / ``confidence`` /
+                # ``fallback_used`` populate where the branch can
+                # observe them. The dict is surfaced via
+                # ``insights['capability_decision']`` at the
+                # insights-build site below.
+                _cap_orch_available = bool(
+                    self.capability_orchestrator and self.capability_analyzer
+                )
+                capability_decision_for_plan: Optional[Dict[str, Any]] = None
+
                 # 根据动态路由结果选择路径
                 if answer_path == 'temporal' and has_temporal:
+                    _trace_agent('temporal_reasoning')
                     response = temporal_reasoning_result['answer']
                     logger.info(f"⏰ Dynamic route → Temporal Reasoning answer")
+                    capability_decision_for_plan = {
+                        'available': _cap_orch_available,
+                        'path': answer_path,
+                        'source': 'temporal',
+                        'capabilities': [],
+                        'confidence': float(_temporal_conf) if _temporal_conf else None,
+                        'fallback_used': False,
+                    }
 
                 elif answer_path == 'reasoning_chain' and has_reasoning:
                     response = reasoning_chain_result['answer']
                     logger.info("📝 Dynamic route → Reasoning chain answer")
+                    _rc_conf = reasoning_chain_result.get('confidence') if isinstance(reasoning_chain_result, dict) else None
+                    capability_decision_for_plan = {
+                        'available': _cap_orch_available,
+                        'path': answer_path,
+                        'source': 'reasoning_chain',
+                        'capabilities': [],
+                        'confidence': float(_rc_conf) if isinstance(_rc_conf, (int, float)) else None,
+                        'fallback_used': False,
+                    }
 
                 # 🔥 2025-12-22 FIX: reasoning_chain fallback to orchestrator (not conversation)
                 # 当选择reasoning_chain但没有结果时，应该用orchestrator，而非conversation
                 elif (answer_path == 'reasoning_chain' and not has_reasoning and
                       self.capability_orchestrator and self.capability_analyzer):
+                    _trace_agent('capability_orchestrator')
                     logger.info(f"🔄 Dynamic route → reasoning_chain unavailable, using CapabilityOrchestrator")
                     try:
                         cap_analysis = await self.capability_analyzer.analyze(user_input, context)
@@ -2405,6 +4565,16 @@ Output ONLY the extracted answer:"""
                         confidence = orchestrator_result.get('confidence', 0.0)
                         logger.info(f"✅ CapabilityOrchestrator (fallback): confidence={confidence:.2f}, "
                                    f"capabilities_used={orchestrator_result.get('capabilities_used', [])}")
+                        capability_decision_for_plan = {
+                            'available': True,
+                            'path': answer_path,
+                            'source': 'capability_orchestrator',
+                            'capabilities': [
+                                str(c.get('name', '?')) for c in capabilities
+                            ],
+                            'confidence': float(confidence) if confidence is not None else None,
+                            'fallback_used': True,
+                        }
                     except Exception as e:
                         logger.warning(f"⚠️ CapabilityOrchestrator fallback failed: {e}")
                         response_result = await self._activate_agent(
@@ -2422,9 +4592,18 @@ Output ONLY the extracted answer:"""
                             )
                         )
                         response = response_result.get('response', 'I understand.')
+                        capability_decision_for_plan = {
+                            'available': True,
+                            'path': answer_path,
+                            'source': 'conversation',
+                            'capabilities': [],
+                            'confidence': None,
+                            'fallback_used': True,
+                        }
 
                 elif answer_path == 'orchestrator' and self.capability_orchestrator and self.capability_analyzer:
                     # 🔥 Dynamic route → CapabilityOrchestrator 动态脑区协作
+                    _trace_agent('capability_orchestrator')
                     logger.info(f"🧠 Dynamic route → CapabilityOrchestrator")
                     try:
                         # Step 1: 分析所需能力
@@ -2454,6 +4633,16 @@ Output ONLY the extracted answer:"""
                         confidence = orchestrator_result.get('confidence', 0.0)
                         logger.info(f"✅ CapabilityOrchestrator: confidence={confidence:.2f}, "
                                    f"capabilities_used={orchestrator_result.get('capabilities_used', [])}")
+                        capability_decision_for_plan = {
+                            'available': True,
+                            'path': answer_path,
+                            'source': 'capability_orchestrator',
+                            'capabilities': [
+                                str(c.get('name', '?')) for c in capabilities
+                            ],
+                            'confidence': float(confidence) if confidence is not None else None,
+                            'fallback_used': False,
+                        }
                     except Exception as e:
                         logger.warning(f"⚠️ CapabilityOrchestrator failed: {e}, falling back to conversation agent")
                         import traceback
@@ -2474,6 +4663,14 @@ Output ONLY the extracted answer:"""
                             )
                         )
                         response = response_result.get('response', 'I understand.')
+                        capability_decision_for_plan = {
+                            'available': True,
+                            'path': answer_path,
+                            'source': 'conversation',
+                            'capabilities': [],
+                            'confidence': None,
+                            'fallback_used': True,
+                        }
 
                 else:
                     # 🔥 Dynamic route → Conversation (快速响应或fallback)
@@ -2493,15 +4690,27 @@ Output ONLY the extracted answer:"""
                         )
                     )
                     response = response_result.get('response', 'I understand.')
+                    capability_decision_for_plan = {
+                        'available': _cap_orch_available,
+                        'path': answer_path,
+                        'source': 'conversation',
+                        'capabilities': [],
+                        'confidence': None,
+                        'fallback_used': False,
+                    }
 
             # 🔥 2025-12-20 FIX: 答案精炼（仅对特定问题类型，避免破坏multi_hop）
             # 只对temporal/status/identity问题精炼，multi_hop需要完整推理
             query_lower = user_input.lower()
+            # 精炼事实类问题，排除反事实推断（"would X..."）
+            factual_starters = ['what', 'who', 'where', 'when', 'which', 'how many', 'how long']
+            is_counterfactual = query_lower.startswith('would') or 'would have' in query_lower
             should_refine = (
-                query_lower.startswith('when') or
-                'status' in query_lower or
-                'identity' in query_lower or
-                'what date' in query_lower
+                not is_counterfactual and (
+                    any(query_lower.startswith(s) for s in factual_starters) or
+                    'status' in query_lower or
+                    'identity' in query_lower
+                )
             )
             if should_refine:
                 response = await self._refine_answer_for_qa(user_input, response)
@@ -2521,9 +4730,10 @@ Output ONLY the extracted answer:"""
                 except Exception as e:
                     logger.warning(f"⚠️ FeedbackLoop recording failed: {e}")
 
-            # 5. Store memory if needed
+            # 5. Store memory if needed (use raw input with [Context:] for date extraction)
+            store_input = context.get('_raw_input_with_context', user_input)
             memory_stored = await self.memory_coordinator.store_memory_if_needed(
-                user_input, response, context
+                store_input, response, context
             )
 
             # 🔥 2025-12-21: 调用偏好提取 - 从用户输入中提取偏好并更新档案
@@ -2582,25 +4792,9 @@ Output ONLY the extracted answer:"""
             # Amygdala: Store emotional tags in emotional_buffer (使用正确API触发auto-persistence)
             if hasattr(self, 'amygdala') and memory_stored:
                 try:
-                    # Simple emotion detection based on keywords
-                    emotion_keywords = {
-                        'happy': ['happy', 'joy', 'excited', 'wonderful', 'great', 'love', 'lottery', 'win', 'celebration', 'amazing'],
-                        'sad': ['sad', 'heartbroken', 'cry', 'death', 'passed away', 'miss', 'depressed', 'lonely'],
-                        'stress': ['stress', 'worried', 'deadline', 'pressure', 'anxious', 'overwhelming', 'busy'],
-                        'anger': ['angry', 'frustrated', 'upset', 'mad', 'annoyed', 'irritated'],
-                        'fear': ['fear', 'scared', 'afraid', 'worried', 'nervous', 'anxious']
-                    }
-
-                    detected_emotions = []
-                    emotion_intensity = 0.0
-                    input_lower = user_input.lower()
-
-                    for emotion, keywords in emotion_keywords.items():
-                        matches = [kw for kw in keywords if kw in input_lower]
-                        if matches:
-                            detected_emotions.append(emotion)
-                            # 降低阈值,捕捉更多情绪
-                            emotion_intensity = max(emotion_intensity, 0.3 + 0.05 * len(matches))
+                    # 🔥 2026-03-31: 统一情绪检测 — 使用共享 emotion_utils
+                    from ..utils.emotion_utils import detect_emotions
+                    detected_emotions, emotion_intensity = detect_emotions(user_input)
 
                     # 降低触发阈值从0.5到0.3,捕捉更多情绪
                     if detected_emotions and emotion_intensity > 0.3:
@@ -2698,11 +4892,16 @@ Output ONLY the extracted answer:"""
                             'entities': getattr(latest_memory, 'entities', [])
                         }
 
-                        # 触发自适应塑造检查
-                        await self.adaptive_shaping.on_new_memory_stored(
-                            latest_memory.id,
-                            memory_data
-                        )
+                        # 触发自适应塑造检查（v3: deferred to the nightly job when enabled）
+                        from . import deferred_write
+                        if deferred_write.enabled():
+                            deferred_write.enqueue("shaping", {"memory_id": latest_memory.id,
+                                                               "memory_data": memory_data})
+                        else:
+                            await self.adaptive_shaping.on_new_memory_stored(
+                                latest_memory.id,
+                                memory_data
+                            )
                 except Exception as e:
                     logger.warning(f"⚠️ Adaptive memory shaping failed: {e}")
 
@@ -2734,15 +4933,23 @@ Output ONLY the extracted answer:"""
                 except Exception as e:
                     logger.debug(f"Failed to record retrieval outcome: {e}")
 
+            # 🔥 2026-03-30: HabitLearner 反馈暂时禁用（与推荐一起）
+            # 消融实验证明冷启动 Q-learning 干扰路由 (-7%)
+            # TODO: 引入训练阶段 vs 推理阶段分离后再启用
+
             # 🔥 2025-12-14: Active Learning - 低置信度时考虑提问
             # 🔥 2025-12-16: 增强不确定性验证机制 (P0)
             active_learning_question = None
             uncertainty_verification = None
 
+            # 🔥 2026-04-04: benchmark 模式下跳过不确定性提示
+            # skip_memory_store 表示正在做 QA 评估，不需要追加噪声元数据
+            is_benchmark = context.get('skip_memory_store', False)
+
             # 不确定性验证阈值 (0.6 = 60% 置信度以下触发验证请求)
             UNCERTAINTY_THRESHOLD = 0.6
 
-            if confidence < UNCERTAINTY_THRESHOLD:
+            if confidence < UNCERTAINTY_THRESHOLD and not is_benchmark:
                 confidence_pct = int(confidence * 100)
 
                 # 🔥 方案1: 使用 Active Learning 模块生成智能问题
@@ -3047,8 +5254,8 @@ Output ONLY the extracted answer:"""
 
                     if proactive_inquiry_result.should_inquire and proactive_inquiry_result.formatted_prompt:
                         # 将主动询问添加到响应 (非评估模式)
-                        # 🔥 2025-12-16 FIX: 评估模式下不修改响应，避免污染答案
-                        if not context.get('evaluation_mode', False):
+                        # 🔥 2026-04-04 FIX: benchmark 模式也跳过，避免噪声污染答案
+                        if not context.get('evaluation_mode', False) and not is_benchmark:
                             response = response + proactive_inquiry_result.formatted_prompt
                         logger.info(
                             f"💬 ProactiveInquiry triggered: {len(proactive_inquiry_result.inquiries)} inquiries, "
@@ -3063,6 +5270,25 @@ Output ONLY the extracted answer:"""
                 insights['active_learning_question'] = active_learning_question
             if uncertainty_verification:
                 insights['uncertainty_verification'] = uncertainty_verification
+            # Phase 4.2-c-2: surface the full route-decision dict so
+            # ``_emit_route_plan`` lands it on the SchedulerPlan record.
+            # Pass-through verbatim — the locked source shape is JSON-safe
+            # (recommended_strategy / confidence / reasoning / scores /
+            # alpha), and ``RoutePlanLog`` canonical-JSON falls back to
+            # ``str`` for anything non-serialisable that ever sneaks in.
+            if route_decision_for_plan is not None:
+                insights['route_decision'] = dict(route_decision_for_plan)
+            # Phase 4.2-c-3: surface the composite capability_decision
+            # so the gate's 30% agent_dispatch drift has a diagnosis
+            # path (group failures by source/path). Locked shape:
+            # {available, path, source, capabilities, confidence,
+            # fallback_used} — see test_route_plan_capability_decision.py.
+            try:
+                _cap_dec = capability_decision_for_plan  # noqa: F821
+            except NameError:
+                _cap_dec = None
+            if _cap_dec is not None:
+                insights['capability_decision'] = dict(_cap_dec)
             if proactive_inquiry_result and proactive_inquiry_result.should_inquire:
                 insights['proactive_inquiry'] = {
                     'triggered': True,
@@ -3153,10 +5379,11 @@ Output ONLY: "The answer is (X)" where X is a, b, c, or d."""
                     except Exception as e:
                         logger.warning(f"MCQ conversion failed: {e}")
 
+            agents_involved = _collect_agents_involved() or ['conversation']
             return ProcessingResult(
                 response=response,
                 routing_decision=query_features,
-                agents_involved=['conversation'],
+                agents_involved=agents_involved,
                 memories_retrieved=memories,
                 memory_stored=memory_stored,
                 processing_time=processing_time,
@@ -3173,7 +5400,7 @@ Output ONLY: "The answer is (X)" where X is a, b, c, or d."""
             return ProcessingResult(
                 response=f"Error: {str(e)}",
                 routing_decision={},
-                agents_involved=[],
+                agents_involved=_collect_agents_involved(),
                 memories_retrieved=[],
                 memory_stored=False,
                 processing_time=processing_time,

@@ -75,7 +75,8 @@ class BasalGangliaAgent(BrainAgent):
         # 🔥 Auto-persistence setup (使用 BMAMPaths 支持并行测试)
         from src.utils.paths import BMAMPaths
         self.state_file = BMAMPaths.BASAL_GANGLIA_STATE
-        self._load_state_from_file()
+        # Phase 6.5a: lazy. State hydration via load_state(resolver),
+        # called by BrainInspiredCoordinator.attach_state().
 
         logger.info(f"✅ BasalGangliaAgent initialized (capacity={capacity})")
 
@@ -452,7 +453,65 @@ class BasalGangliaAgent(BrainAgent):
         logger.info(f"✅ Exported BasalGangliaAgent state: {len(skills_data)} skills")
         return state
 
-    def load_state(self, state: Dict[str, Any]) -> bool:
+    # ----- Phase 6.5a: scope-aware load/save adapters ------------------ #
+
+    STATE_FILENAME = 'basal_ganglia_state.json'
+
+    def load_state(self, source) -> bool:
+        """Polymorphic load — Phase 6.5a accepts ScopePathResolver
+        OR a state dict (legacy MemoryArchiveManager API)."""
+        from src.coordination.scope_paths import ScopePathResolver
+        if isinstance(source, ScopePathResolver):
+            return self._load_state_from_resolver(source)
+        if isinstance(source, dict):
+            return self._load_state_from_dict(source)
+        raise TypeError(
+            f'load_state expected dict or ScopePathResolver, '
+            f'got {type(source).__name__}'
+        )
+
+    def _load_state_from_resolver(self, resolver) -> bool:
+        candidates = [
+            resolver.path_for('state', self.STATE_FILENAME),
+            *resolver.legacy_paths('state', self.STATE_FILENAME),
+        ]
+        for p in candidates:
+            if not p.exists():
+                continue
+            try:
+                with open(p, 'r') as f:
+                    state = json.load(f)
+                if self._load_state_from_dict(state):
+                    logger.info(f"✅ BasalGanglia loaded state from {p}")
+                    return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"failed to load basal_ganglia state from {p}: {e}")
+        return False
+
+    def save_state(self, resolver) -> bool:
+        """Phase 6.5a: write state to data/<scope>/state/basal_ganglia_state.json."""
+        from src.coordination.scope_paths import ScopePathResolver
+        if not isinstance(resolver, ScopePathResolver):
+            raise TypeError(
+                f'save_state expected ScopePathResolver, got '
+                f'{type(resolver).__name__}'
+            )
+        path = resolver.path_for('state', self.STATE_FILENAME)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, 'w') as f:
+                json.dump(self.export_state(), f, indent=2)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"failed to save basal_ganglia state to {path}: {e}")
+            return False
+
+    def clear_caches(self) -> None:
+        """Phase 6.3 / 6.5a: reset in-memory state on attach."""
+        self.skills.clear()
+        self.total_stored = 0
+
+    def _load_state_from_dict(self, state: Dict[str, Any]) -> bool:
         """
         Load basal ganglia state from exported data.
 

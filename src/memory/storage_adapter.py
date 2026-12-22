@@ -10,6 +10,7 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime
 from dataclasses import dataclass
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -267,16 +268,30 @@ class MemoryStorageAdapter:
             except Exception as e:
                 logger.warning(f"FAISS sync failed for {memory_id}: {e}")
 
-        # 2. 🔥 FIX-011: 同步到 DBManager (MemoryRetrievalAgent 使用)
-        if self.global_db_manager:
+        # 2. FIX-011 (deprecated): DBManager dual-write
+        # Controlled by BMAM_USE_DISTRIBUTED_RETRIEVAL env var.
+        # Default "true" => skip dual-write (FIX-016 distributed
+        # retrieval is the primary path).
+        # Set to "false" to re-enable the legacy dual-write.
+        _use_distributed = os.environ.get(
+            "BMAM_USE_DISTRIBUTED_RETRIEVAL", "true"
+        ).lower() in ("true", "1", "yes")
+
+        if not _use_distributed and self.global_db_manager:
             try:
                 # 创建 MemoryItem
                 memory_item = MemoryItem(
                     id=memory_id,
                     content=content,
-                    memory_type=memory_dict.get('metadata', {}).get('memory_type', 'episodic'),
-                    importance=memory_dict.get('importance', 0.5),
-                    emotion_tags=memory_dict.get('emotion_tags', []),
+                    memory_type=memory_dict.get(
+                        'metadata', {}
+                    ).get('memory_type', 'episodic'),
+                    importance=memory_dict.get(
+                        'importance', 0.5
+                    ),
+                    emotion_tags=memory_dict.get(
+                        'emotion_tags', []
+                    ),
                     context_tags=[self.agent_id],
                     metadata=memory_dict.get('metadata', {})
                 )
@@ -286,16 +301,32 @@ class MemoryStorageAdapter:
                     memory_item.embedding = np.array(embedding)
 
                 # 保存到 DB
-                success = self.global_db_manager.save_memory(memory_item)
+                success = self.global_db_manager.save_memory(
+                    memory_item
+                )
                 if success:
                     self.stats['db_syncs'] += 1
                     db_ok = True
-                    logger.debug(f"✅ DB sync: {memory_id}")
+                    logger.debug(
+                        f"DB sync: {memory_id}"
+                    )
                 else:
-                    logger.warning(f"DB sync returned False for {memory_id}")
+                    logger.warning(
+                        f"DB sync returned False "
+                        f"for {memory_id}"
+                    )
 
             except Exception as e:
-                logger.warning(f"DB sync failed for {memory_id}: {e}")
+                logger.warning(
+                    f"DB sync failed for "
+                    f"{memory_id}: {e}"
+                )
+        elif _use_distributed and self.global_db_manager:
+            logger.debug(
+                f"Skipping DBManager dual-write for "
+                f"{memory_id} (distributed retrieval "
+                f"enabled via FIX-016)"
+            )
 
         return faiss_ok or db_ok
 

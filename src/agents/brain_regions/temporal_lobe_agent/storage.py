@@ -4,6 +4,8 @@ Storage operations for Temporal Lobe Agent
 """
 
 import logging
+import shutil
+import threading
 import uuid
 import sqlite3
 import json
@@ -22,16 +24,140 @@ class StorageMixin:
     """Storage operations mixin for TemporalLobeAgent"""
 
     def _init_persistence(self):
-        """Initialize auto-persistence mechanism (SQLite database)"""
+        """Phase 1.2.C: I/O-free persistence setup.
+
+        Stores ``self.db_path`` and creates the lazy-load lock,
+        but does NOT open SQLite, create schema, or load memories.
+        Schema creation + memory load are deferred to
+        ``_ensure_loaded()``, called by the first persistence op.
+        """
         from src.utils.paths import BMAMPaths
         self.db_path = BMAMPaths.TEMPORAL_LOBE_DB
+        # mkdir is cheap and idempotent — leave it eager so the
+        # first sqlite3.connect doesn't race on the parent dir.
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Phase 6.5e.3 will wire legacy_paths via rebind(); 1.2.C
+        # only plumbs the attribute.
+        self._legacy_db_paths: List[Path] = []
+        self._persistence_loaded = False
+        self._persistence_load_lock = threading.Lock()
 
-        # Create database schema if not exists
-        self._init_database()
+    def _ensure_loaded(self) -> None:
+        """Phase 1.2.C: lazy schema creation + memory load on
+        first persistence op. Idempotent + thread-safe.
 
-        # Auto-load existing memories from database
-        self._load_from_database()
+        Phase 6.5e.3: bootstrap from legacy paths BEFORE schema
+        creation, so the schema check runs against the migrated
+        file rather than an empty fresh DB.
+        """
+        if self._persistence_loaded:
+            return
+        with self._persistence_load_lock:
+            if self._persistence_loaded:
+                return
+            # Schema first, then load. Marking _persistence_loaded
+            # before _load_from_database matters because the load
+            # path may itself touch self.db_path; this avoids any
+            # accidental re-entry.
+            self._persistence_loaded = True
+            try:
+                self._bootstrap_legacy_db_if_needed()
+                self._init_database()
+                self._load_from_database()
+            except Exception as e:  # noqa: BLE001
+                # If anything fails, leave the flag True (we tried)
+                # and rely on individual ops to handle DB errors.
+                logger.warning(
+                    f"TemporalLobe persistence ensure_loaded failed: {e}"
+                )
+
+    def _bootstrap_legacy_db_if_needed(self) -> None:
+        """Phase 6.5e.3: one-time copy of a legacy temporal_lobe.db
+        + WAL/SHM sidecars to the new path if (a) the new path
+        does not yet exist and (b) at least one
+        ``self._legacy_db_paths`` entry exists. Best-effort: any
+        failure logs a warning but does not block schema creation.
+
+        SQLite WAL journals are sidecar files
+        (``<db>-wal``, ``<db>-shm``); copying them preserves
+        committed-but-unwritten WAL pages from the legacy DB.
+        """
+        if not self._legacy_db_paths:
+            return
+        new_path = Path(self.db_path)
+        if new_path.exists():
+            return  # already migrated or fresh new DB present
+        for legacy_path in self._legacy_db_paths:
+            legacy_path = Path(legacy_path)
+            if not legacy_path.exists():
+                continue
+            try:
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(legacy_path, new_path)
+                # Copy WAL / SHM sidecars if present.
+                for suffix in ('-wal', '-shm'):
+                    side = legacy_path.parent / (legacy_path.name + suffix)
+                    if side.exists():
+                        shutil.copy2(
+                            side,
+                            new_path.parent / (new_path.name + suffix),
+                        )
+                logger.info(
+                    f"TemporalLobe bootstrapped legacy DB "
+                    f"{legacy_path} → {new_path}"
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"TemporalLobe legacy bootstrap from {legacy_path} "
+                    f"failed: {e}"
+                )
+
+    def close(self) -> None:
+        """Phase 1.2.C: release any in-memory cache associated
+        with the loaded DB and reset to lazy state.
+
+        TemporalLobe opens its sqlite3.Connection per operation
+        (no persistent connection held), so close() is mainly
+        about clearing the in-memory caches that ``_load_from_database``
+        populated, plus the ``_persistence_loaded`` flag, so a
+        subsequent op reloads fresh.
+
+        Idempotent — safe before any op was issued; double-close
+        is fine.
+        """
+        with self._persistence_load_lock:
+            if not self._persistence_loaded and not self.memories:
+                return
+            self.memories.clear()
+            self.memory_dict.clear()
+            if hasattr(self, 'inverted_index') and self.inverted_index is not None:
+                self.inverted_index.clear()
+            self._persistence_loaded = False
+
+    def dispose(self) -> None:
+        """Alias for ``close()`` (mirrors DatabaseManager /
+        FAISSVectorDatabase from 1.2.A / 1.2.B)."""
+        self.close()
+
+    def rebind(self, db_path, *, legacy_paths=None) -> None:
+        """Phase 1.2.C: retarget the temporal-lobe SQLite at a
+        new path. Closes the current state (clears caches +
+        resets _persistence_loaded), updates db_path and
+        legacy_paths, ensures parent dir exists. Next persistence
+        op opens a fresh DB at the new path.
+
+        ``legacy_paths`` is plumbed for Phase 6.5e.3 (one-time
+        bootstrap copy from a pre-Phase-6 temporal_lobe.db).
+        1.2.C only stores the value; 6.5e.3 will consume it.
+        """
+        self.close()
+        self.db_path = Path(db_path)
+        self._legacy_db_paths = [Path(p) for p in (legacy_paths or [])]
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        logger.debug(
+            f"TemporalLobeAgent rebound (lazy): {self.db_path}"
+        )
 
     def _init_database(self):
         """Initialize SQLite database schema for semantic memories and KG"""
@@ -146,7 +272,13 @@ class StorageMixin:
         )
 
     def _save_to_database(self, memory: SemanticMemory):
-        """Save a single memory to SQLite database (auto-persistence)"""
+        """Save a single memory to SQLite database (auto-persistence).
+
+        Phase 1.2.C: ensures the schema is created (and existing
+        memories loaded) before the first save, so callers don't
+        need to remember an init step.
+        """
+        self._ensure_loaded()
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
@@ -177,7 +309,12 @@ class StorageMixin:
             conn.close()
 
     def _save_kg_triple_to_database(self, subject: str, predicate: str, obj: str):
-        """Save a single KG triple to database"""
+        """Save a single KG triple to database.
+
+        Phase 1.2.C: ensures the schema is created before the
+        first save.
+        """
+        self._ensure_loaded()
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
@@ -258,8 +395,9 @@ class StorageMixin:
                    f"content_len={len(content)}")
 
         # 存储到列表
-        self.memories.append(memory)
-        self.memory_dict[memory.id] = memory
+        async with self._memory_write_lock:
+            self.memories.append(memory)
+            self.memory_dict[memory.id] = memory
 
         logger.debug(f"📥 [TemporalLobe] Added to self.memories, total count={len(self.memories)}")
 

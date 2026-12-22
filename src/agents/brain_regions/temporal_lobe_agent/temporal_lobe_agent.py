@@ -102,6 +102,27 @@ class TemporalLobeAgent(
             f"kg_shared={'yes' if knowledge_graph_builder else 'no'})"
         )
 
+    # Phase 6.3 / 6.5a: namespace cache invalidation hook. SQLite
+    # path migration is deferred to 6.5c with DatabaseManager;
+    # for now this hook just resets the in-memory caches that
+    # could leak across a scope switch.
+    def clear_caches(self) -> None:
+        self.memories.clear()
+        self.memory_dict.clear()
+        self.inverted_index.clear()
+        # Reset transient counters; persistent counters live in
+        # the SQLite db that 6.5e.3 will migrate.
+        self.total_stored = 0
+        self.total_forgotten = 0
+        # Phase 1.2.C: also reset the lazy-load flag so the next
+        # persistence op re-reads the DB. Without this, a Phase
+        # 6.3 attach_state on the same scope would leave the
+        # in-memory caches empty but ``_persistence_loaded``
+        # still True, and subsequent ops would not reload from
+        # disk.
+        if hasattr(self, '_persistence_loaded'):
+            self._persistence_loaded = False
+
     async def process_message(self, message: AgentMessage) -> Dict[str, Any]:
         """处理消息"""
         action = message.content.get('action')

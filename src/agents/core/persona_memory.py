@@ -52,6 +52,20 @@ class PersonaMemoryAgent(BrainAgent):
             logger.warning(f"⚠️ UserPortraitManager initialization failed: {e}")
             self.portrait_manager = None
 
+    def clear_caches(self) -> None:
+        """Scope switch (BMAM-2 §L3): the user portraits are per user and must not carry over into
+        another scope's session. They are persisted first, then dropped from memory; the manager
+        reloads a portrait from disk on its next request (2026-10-06)."""
+        self.total_persona_memories = 0
+        pm = getattr(self, 'portrait_manager', None)
+        cache = getattr(pm, 'cache', None)
+        if isinstance(cache, dict) and cache:
+            try:
+                pm._save_all_portraits()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"persona portraits not saved before clearing: {e}")
+            cache.clear()
+
     async def process_message(self, message: AgentMessage) -> Dict[str, Any]:
         action = message.content.get('action')
 
@@ -217,7 +231,8 @@ class PersonaMemoryAgent(BrainAgent):
                 query,
                 search_type='semantic',
                 k=k * 5,  # 🔥 增大候选池以便筛选
-                threshold=0.10  # 🔥 降低阈值以捕获更多相关记忆
+                threshold=0.10,  # 🔥 降低阈值以捕获更多相关记忆
+                user_id=user_id  # 🔥 P0: 传递 user_id 到底层做隔离过滤
             )
         except Exception as exc:
             logger.warning(f"Persona memory retrieval failed: {exc}")
@@ -372,12 +387,11 @@ class PersonaMemoryAgent(BrainAgent):
         if not self.db_manager:
             return {'memories': [], 'error': 'db_manager not available'}
 
-        # 获取更多记忆以便过滤
-        fetch_limit = limit * 3 if user_id else limit
-
+        # 🔥 P0: 传递 user_id 到 DB 层做隔离过滤，不再依赖 post-filtering
         memories = self.db_manager.load_memories_by_criteria(
             memory_type='persona',
-            limit=fetch_limit
+            limit=limit,
+            user_id=user_id  # DB-level filtering
         )
 
         # 🔥 2025-12-24: user_id 过滤 - 允许 'default' 用户的记忆 (恢复自52%)

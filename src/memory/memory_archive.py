@@ -288,13 +288,15 @@ class MemoryArchive:
                 hippo_file = brain_regions_dir / "hippocampus.json"
                 with open(hippo_file, 'w', encoding='utf-8') as f:
                     json.dump(hippo_state, f, indent=2, ensure_ascii=False)
+                hippo_memory_count = len(hippo_state.get('memories', []))
                 brain_regions_info['hippocampus'] = {
                     'file': 'brain_regions/hippocampus.json',
                     'format': 'json',
                     'required': False,
-                    'memory_count': len(hippo_state.get('memories', []))
+                    'memory_count': hippo_memory_count
                 }
-                logger.info(f"   ✓ Exported Hippocampus: {len(hippo_state.get('memories', []))} memories")
+                total_memories += hippo_memory_count
+                logger.info(f"   ✓ Exported Hippocampus: {hippo_memory_count} memories")
             except Exception as e:
                 logger.warning(f"   ⚠️ Hippocampus export failed: {e}")
 

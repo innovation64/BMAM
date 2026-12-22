@@ -46,6 +46,10 @@ class EmbeddingService:
             f"(dimension: {self.dimension}) with caching enabled"
         )
 
+    async def encode_media(self, text: str, image: str) -> np.ndarray:
+        """Encode a picture (a data: URL), optionally with words, into the same space as text."""
+        return np.array(await self.service.encode_media(text, image), dtype=np.float32)
+
     async def encode_text(self, text: str) -> np.ndarray:
         """
         Encode Single Text to Vector Embedding

@@ -21,6 +21,7 @@ Key-Value Stores - 键值分离存储
 
 import logging
 import json
+import shutil
 import sqlite3
 import numpy as np
 from datetime import datetime
@@ -414,42 +415,162 @@ class ValueStore:
         """
         初始化值存储
 
+        Phase 1.2.D2: when ``use_memory=False`` and a ``db_path``
+        is provided, construction is I/O-free. Schema creation is
+        deferred to ``_ensure_loaded()`` on first persistence op.
+        ``use_memory=True`` keeps the pure-in-memory path
+        unchanged (no DB at all).
+
         Args:
             db_path: SQLite数据库路径（如果为None且use_memory=False，使用内存字典）
             use_memory: 是否使用纯内存存储
         """
         self.db_path = db_path
         self.use_memory = use_memory or db_path is None
+        self._lock = threading.Lock()
 
         if self.use_memory:
             self.memory_store: Dict[str, Dict[str, Any]] = {}
+            # Pure-in-memory mode: no DB to lazy-load. The flag
+            # stays False forever as a no-op marker.
+            self._persistence_loaded = False
+            self._persistence_load_lock = threading.Lock()
+            self._legacy_db_paths: List[Path] = []
         else:
-            self._init_db()
-
-        self._lock = threading.Lock()
+            # Phase 1.2.D2: lazy. Defer schema creation; only
+            # store the path + lock plumbing.
+            self._persistence_loaded = False
+            self._persistence_load_lock = threading.Lock()
+            self._legacy_db_paths: List[Path] = []
 
         logger.info(f"ValueStore initialized: {'memory' if self.use_memory else db_path}")
 
     def _init_db(self):
-        """初始化SQLite数据库"""
-        conn = sqlite3.connect(self.db_path)
-        conn.execute('''
-            CREATE TABLE IF NOT EXISTS memory_values (
-                memory_id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                details TEXT,
-                source_reliability REAL DEFAULT 1.0,
-                importance REAL DEFAULT 0.5,
-                emotion_intensity REAL DEFAULT 0.0,
-                created_at TEXT,
-                last_accessed TEXT,
-                access_count INTEGER DEFAULT 0
-            )
-        ''')
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_importance ON memory_values(importance)')
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_created_at ON memory_values(created_at)')
-        conn.commit()
-        conn.close()
+        """Legacy entry point — Phase 1.2.D2 routes through
+        ``_ensure_loaded()`` so external callers that still call
+        this directly get the same lazy-init treatment.
+        """
+        self._ensure_loaded()
+
+    def _bootstrap_legacy_db_if_needed(self) -> None:
+        """Phase 6.5e.5: one-time copy of a legacy
+        kv_value_store.db (+ -wal/-shm sidecars) to the new path
+        when the new path is missing and at least one
+        ``self._legacy_db_paths`` entry exists.
+
+        Best-effort. Idempotent: skips if the new path already
+        exists.
+        """
+        if self.use_memory or not self._legacy_db_paths or not self.db_path:
+            return
+        new_path = Path(self.db_path)
+        if new_path.exists():
+            return
+        for legacy_path in self._legacy_db_paths:
+            legacy_path = Path(legacy_path)
+            if not legacy_path.exists():
+                continue
+            try:
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(legacy_path, new_path)
+                for suffix in ('-wal', '-shm'):
+                    side = legacy_path.parent / (legacy_path.name + suffix)
+                    if side.exists():
+                        shutil.copy2(
+                            side,
+                            new_path.parent / (new_path.name + suffix),
+                        )
+                logger.info(
+                    f"ValueStore bootstrapped legacy DB "
+                    f"{legacy_path} → {new_path}"
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"ValueStore legacy bootstrap from {legacy_path} "
+                    f"failed: {e}"
+                )
+
+    def _ensure_loaded(self) -> None:
+        """Phase 1.2.D2: lazy SQLite schema creation on first
+        persistence op. Idempotent + thread-safe.
+
+        No-op for ``use_memory=True``.
+
+        Phase 6.5e.5: bootstrap from legacy paths BEFORE schema
+        creation, so the schema check runs against the migrated
+        file rather than an empty fresh DB.
+        """
+        if self.use_memory or self._persistence_loaded:
+            return
+        with self._persistence_load_lock:
+            if self._persistence_loaded:
+                return
+            try:
+                Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+                self._bootstrap_legacy_db_if_needed()
+                conn = sqlite3.connect(self.db_path)
+                conn.execute('''
+                    CREATE TABLE IF NOT EXISTS memory_values (
+                        memory_id TEXT PRIMARY KEY,
+                        content TEXT NOT NULL,
+                        details TEXT,
+                        source_reliability REAL DEFAULT 1.0,
+                        importance REAL DEFAULT 0.5,
+                        emotion_intensity REAL DEFAULT 0.0,
+                        created_at TEXT,
+                        last_accessed TEXT,
+                        access_count INTEGER DEFAULT 0
+                    )
+                ''')
+                conn.execute(
+                    'CREATE INDEX IF NOT EXISTS idx_importance ON memory_values(importance)'
+                )
+                conn.execute(
+                    'CREATE INDEX IF NOT EXISTS idx_created_at ON memory_values(created_at)'
+                )
+                conn.commit()
+                conn.close()
+                self._persistence_loaded = True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"ValueStore _ensure_loaded failed: {e}")
+
+    def close(self) -> None:
+        """Phase 1.2.D2: reset the lazy flag.
+
+        ValueStore opens sqlite3.connect per operation (no
+        persistent connection held), so close() is mainly about
+        marking the lazy state — the next op runs schema creation
+        again if the file was removed.
+
+        Idempotent. Safe in pure-in-memory mode (no-op).
+        """
+        with self._persistence_load_lock:
+            self._persistence_loaded = False
+
+    def dispose(self) -> None:
+        """Alias for ``close()`` (mirrors DatabaseManager / FAISS /
+        TemporalLobe / ShortTermMemory)."""
+        self.close()
+
+    def rebind(self, db_path: str, *, legacy_paths=None) -> None:
+        """Phase 1.2.D2: retarget the SQLite store at a new path.
+
+        Closes current state, updates ``db_path`` and
+        ``_legacy_db_paths``, ensures the new parent dir exists,
+        and resets to the lazy state. Next persistence op opens
+        a fresh schema at the new path.
+
+        ``legacy_paths`` is plumbed for Phase 6.5e.5 (one-time
+        bootstrap copy from a pre-Phase-6 kv_value_store.db).
+        1.2.D2 only stores the value; 6.5e.5 will consume it.
+        """
+        self.close()
+        self.db_path = str(db_path) if db_path is not None else None
+        self.use_memory = self.db_path is None
+        self._legacy_db_paths = [Path(p) for p in (legacy_paths or [])]
+        if self.db_path and not self.use_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
     def store_value(
         self,
@@ -486,6 +607,7 @@ class ValueStore:
                     'access_count': 0
                 }
         else:
+            self._ensure_loaded()
             conn = sqlite3.connect(self.db_path)
             conn.execute('''
                 INSERT OR REPLACE INTO memory_values
@@ -528,6 +650,7 @@ class ValueStore:
                     'emotion_intensity': entry['emotion_intensity']
                 }
         else:
+            self._ensure_loaded()
             conn = sqlite3.connect(self.db_path)
             cursor = conn.execute('''
                 SELECT content, details, source_reliability, importance, emotion_intensity
@@ -582,6 +705,7 @@ class ValueStore:
                             'emotion_intensity': entry['emotion_intensity']
                         }
         else:
+            self._ensure_loaded()
             conn = sqlite3.connect(self.db_path)
             placeholders = ','.join('?' * len(memory_ids))
             cursor = conn.execute(f'''
@@ -609,6 +733,7 @@ class ValueStore:
                 if memory_id in self.memory_store:
                     del self.memory_store[memory_id]
         else:
+            self._ensure_loaded()
             conn = sqlite3.connect(self.db_path)
             conn.execute('DELETE FROM memory_values WHERE memory_id = ?', (memory_id,))
             conn.commit()
@@ -623,6 +748,7 @@ class ValueStore:
                     'storage_type': 'memory'
                 }
         else:
+            self._ensure_loaded()
             conn = sqlite3.connect(self.db_path)
             cursor = conn.execute('SELECT COUNT(*) FROM memory_values')
             count = cursor.fetchone()[0]
@@ -653,10 +779,101 @@ class KeyValueMemoryStore:
             value_store_path: 值存储数据库路径
             enable_vector_index: 是否启用向量索引
         """
+        self._enable_vector_index = enable_vector_index
         self.key_store = KeyStore(enable_vector_index=enable_vector_index)
         self.value_store = ValueStore(db_path=value_store_path)
+        # Keys (vectors, entities, time, relations) used to live only in RAM and were
+        # lost on restart; they are now persisted next to the values. The key index is
+        # (re)loaded lazily for whichever DB the value store currently points at, which
+        # also stops keys leaking across scopes when the value store is rebound.
+        self._keys_lock = threading.Lock()
+        self._keys_loaded_for: Any = object()  # sentinel: nothing loaded yet
 
         logger.info("KeyValueMemoryStore initialized")
+
+    # ------------------------------------------------------------------
+    # Key persistence (brain-loop v3)
+    # ------------------------------------------------------------------
+
+    def _keys_db_path(self) -> Optional[str]:
+        vs = self.value_store
+        return None if getattr(vs, "use_memory", True) or not vs.db_path else str(vs.db_path)
+
+    def _keys_conn(self, path: str) -> sqlite3.Connection:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS memory_keys ("
+            " memory_id TEXT PRIMARY KEY, vector BLOB, entities TEXT, timestamp TEXT,"
+            " relations TEXT, discriminative TEXT)"
+        )
+        return conn
+
+    def ensure_keys_loaded(self) -> None:
+        """Load the persisted key index for the current value-store DB (idempotent)."""
+        path = self._keys_db_path()
+        if path == self._keys_loaded_for:
+            return
+        with self._keys_lock:
+            if path == self._keys_loaded_for:
+                return
+            fresh = KeyStore(enable_vector_index=self._enable_vector_index)
+            if path:
+                conn = self._keys_conn(path)
+                try:
+                    rows = conn.execute(
+                        "SELECT memory_id, vector, entities, timestamp, relations, discriminative"
+                        " FROM memory_keys"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                for mid, vec, ents, ts, rels, disc in rows:
+                    fresh.store_key(
+                        memory_id=mid,
+                        vector=np.frombuffer(vec, dtype=np.float32).copy() if vec else None,
+                        entities=json.loads(ents) if ents else None,
+                        timestamp=datetime.fromisoformat(ts) if ts else None,
+                        relations=[tuple(r) for r in json.loads(rels)] if rels else None,
+                        discriminative=json.loads(disc) if disc else None,
+                    )
+                if rows:
+                    logger.info(f"KeyValueMemoryStore: loaded {len(rows)} persisted keys from {path}")
+            self.key_store = fresh
+            self._keys_loaded_for = path
+
+    def _persist_key(self, memory_id: str, vector, entities, timestamp, relations, discriminative) -> None:
+        path = self._keys_db_path()
+        if not path:
+            return
+        vec = None
+        if vector is not None:
+            vec = np.asarray(vector, dtype=np.float32).ravel().tobytes()
+        conn = self._keys_conn(path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_keys VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    memory_id, vec,
+                    json.dumps(list(entities), ensure_ascii=False) if entities else None,
+                    timestamp.isoformat() if isinstance(timestamp, datetime) else None,
+                    json.dumps([list(r) for r in relations], ensure_ascii=False) if relations else None,
+                    json.dumps(list(discriminative), ensure_ascii=False) if discriminative else None,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _unpersist_key(self, memory_id: str) -> None:
+        path = self._keys_db_path()
+        if not path:
+            return
+        conn = self._keys_conn(path)
+        try:
+            conn.execute("DELETE FROM memory_keys WHERE memory_id = ?", (memory_id,))
+            conn.commit()
+        finally:
+            conn.close()
 
     def store(
         self,
@@ -687,6 +904,7 @@ class KeyValueMemoryStore:
             emotion_intensity: 情感强度
         """
         # 存储键
+        self.ensure_keys_loaded()
         self.key_store.store_key(
             memory_id=memory_id,
             vector=vector,
@@ -695,6 +913,8 @@ class KeyValueMemoryStore:
             relations=relations,
             discriminative=discriminative
         )
+
+        self._persist_key(memory_id, vector, entities, timestamp, relations, discriminative)
 
         # 存储值
         self.value_store.store_value(
@@ -731,6 +951,7 @@ class KeyValueMemoryStore:
             检索结果列表
         """
         # 键检索
+        self.ensure_keys_loaded()
         key_results = self.key_store.query(
             query_vector=query_vector,
             query_entities=query_entities,
@@ -769,7 +990,9 @@ class KeyValueMemoryStore:
 
     def remove(self, memory_id: str):
         """移除记忆"""
+        self.ensure_keys_loaded()
         self.key_store.remove_key(memory_id)
+        self._unpersist_key(memory_id)
         self.value_store.remove_value(memory_id)
 
     def get_statistics(self) -> Dict[str, Any]:
@@ -856,6 +1079,7 @@ class KeyValueMemoryStore:
             return []
 
         # 获取所有记忆
+        self.ensure_keys_loaded()
         all_memory_ids = list(self.key_store.keys.keys())
         if not all_memory_ids:
             return []

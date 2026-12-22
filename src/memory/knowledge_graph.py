@@ -101,14 +101,24 @@ class LightweightKnowledgeGraph:
     5. 持久化存储
     """
 
-    def __init__(self, save_dir: str = None):
-        """初始化知识图谱"""
+    def __init__(self, save_dir: str = None, *, legacy_save_dirs=None):
+        """初始化知识图谱.
+
+        Phase 6.5b: ``legacy_save_dirs`` is an optional list of
+        directories consulted on load when the primary
+        ``save_dir`` is missing the file. The default-scope
+        ScopePathResolver feeds this with the historical
+        ``data/cache/knowledge_graph/`` location so a coordinator
+        upgrading from a pre-Phase-6 build still finds its
+        graph + nodes + edges.
+        """
         # 🔥 使用 BMAMPaths 统一路径管理
         from ..utils.paths import BMAMPaths
         if save_dir is None:
             save_dir = BMAMPaths.KG_CACHE_DIR
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
+        self._legacy_save_dirs = [Path(p) for p in (legacy_save_dirs or [])]
 
         # 主图结构 (有向多重图)
         self.graph = nx.MultiDiGraph()
@@ -562,18 +572,40 @@ class LightweightKnowledgeGraph:
     # ==================== 持久化 ====================
 
     def _load_graph(self):
-        """加载图数据"""
-        graph_file = self.save_dir / "graph.pkl"
-        nodes_file = self.save_dir / "nodes.json"
-        edges_file = self.save_dir / "edges.json"
+        """加载图数据.
 
+        Phase 6.5b: tries the primary ``save_dir`` first; if every
+        file is missing there, falls back to each directory in
+        ``self._legacy_save_dirs`` (default-scope only, fed by
+        ScopePathResolver.legacy_paths). Once any directory yields
+        a non-empty graph, loading stops — we don't merge across
+        directories to keep determinism.
+        """
+        candidates = [self.save_dir, *self._legacy_save_dirs]
+        for candidate in candidates:
+            if self._try_load_from_dir(candidate):
+                self._update_stats()
+                logger.info(
+                    f"加载知识图谱: {self.stats['total_nodes']}节点, "
+                    f"{self.stats['total_edges']}边 from {candidate}"
+                )
+                return
+        # No directory had loadable data — nothing to do.
+        self._update_stats()
+
+    def _try_load_from_dir(self, directory: Path) -> bool:
+        """Phase 6.5b helper: load graph + nodes + edges from one
+        directory. Returns True iff at least one file was read.
+        """
+        graph_file = directory / "graph.pkl"
+        nodes_file = directory / "nodes.json"
+        edges_file = directory / "edges.json"
+        loaded_anything = False
         try:
-            # 加载NetworkX图
             if graph_file.exists():
                 with open(graph_file, 'rb') as f:
                     self.graph = pickle.load(f)
-
-            # 加载节点
+                loaded_anything = True
             if nodes_file.exists():
                 with open(nodes_file, 'r', encoding='utf-8') as f:
                     nodes_data = json.load(f)
@@ -587,11 +619,9 @@ class LightweightKnowledgeGraph:
                         node.created_at = datetime.fromisoformat(node_data['created_at'])
                         node.access_count = node_data.get('access_count', 0)
                         node.importance = node_data.get('importance', 0.5)
-
                         self.nodes[node.node_id] = node
                         self.entity_type_index[node.entity_type].add(node.node_id)
-
-            # 加载边
+                loaded_anything = True
             if edges_file.exists():
                 with open(edges_file, 'r', encoding='utf-8') as f:
                     edges_data = json.load(f)
@@ -605,21 +635,16 @@ class LightweightKnowledgeGraph:
                         )
                         edge.created_at = datetime.fromisoformat(edge_data['created_at'])
                         edge.access_count = edge_data.get('access_count', 0)
-
                         edge_key = f"{edge.source_id}-{edge.relation_type}-{edge.target_id}"
                         self.edges[edge_key] = edge
                         self.relation_type_index[edge.relation_type].add(
                             (edge.source_id, edge.target_id)
                         )
-
-            # 更新统计
-            self._update_stats()
-
-            logger.info(f"加载知识图谱: {self.stats['total_nodes']}节点, "
-                       f"{self.stats['total_edges']}边")
-
+                loaded_anything = True
         except Exception as e:
-            logger.warning(f"加载图数据失败: {e}")
+            logger.warning(f"加载图数据失败 from {directory}: {e}")
+            return False
+        return loaded_anything
 
     def save_graph(self):
         """保存图数据"""

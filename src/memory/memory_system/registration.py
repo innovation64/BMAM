@@ -58,8 +58,8 @@ def register_memory_system_components(
         factory=lambda c: EmbeddingServiceAdapter(
             EmbeddingService(
                 model=config.embedding_model,
-                dimension=config.embedding_dim,
-                use_cache=config.use_embedding_cache
+                dimension=config.embedding_dimension,
+                use_cache=config.enable_cache
             )
         ),
         lifecycle=Lifecycle.SINGLETON
@@ -71,7 +71,7 @@ def register_memory_system_components(
         IVectorDatabase,
         factory=lambda c: VectorDatabaseAdapter(
             FAISSVectorDatabase(
-                dimension=config.embedding_dim
+                dimension=config.embedding_dimension
             )
         ),
         lifecycle=Lifecycle.SINGLETON

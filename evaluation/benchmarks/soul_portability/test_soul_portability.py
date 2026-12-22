@@ -302,8 +302,8 @@ async def phase2_export(coord, archive_name: str) -> Tuple[bool, str, int, List[
         return False, "", 0, []
 
 
-async def phase3_restore(archive_path: str) -> Tuple[bool, int, List[str]]:
-    """Phase 3: 清空并恢复记忆"""
+async def phase3_restore(archive_path: str) -> Tuple[bool, int, List[str], Any]:
+    """Phase 3: 清空并恢复记忆。返回 (success, count, regions, coordinator)"""
     print("\n🔄 Phase 3: 清空并恢复记忆")
     print("-" * 40)
 
@@ -332,22 +332,23 @@ async def phase3_restore(archive_path: str) -> Tuple[bool, int, List[str]]:
 
         if not result['success']:
             print(f"  ✗ 恢复失败: {result.get('error', 'Unknown error')}")
-            return False, 0, []
+            return False, 0, [], coord
 
         stats = result.get('statistics', {})
         memories_count = stats.get('total_memories', 0)
-        brain_regions = result.get('brain_regions', [])
+        brain_regions_data = result.get('brain_regions_data', {})
+        brain_regions = list(brain_regions_data.keys()) if brain_regions_data else []
 
         print(f"  ✓ 恢复记忆: {memories_count} 条")
         print(f"  ✓ 恢复脑区: {brain_regions}")
 
-        return True, memories_count, brain_regions
+        return True, memories_count, brain_regions, coord
 
     except Exception as e:
         print(f"  ✗ 恢复异常: {e}")
         import traceback
         traceback.print_exc()
-        return False, 0, []
+        return False, 0, [], coord
 
 
 async def phase4_consistency(coord, original_answers: Dict[str, str]) -> Tuple[Dict[str, str], float, int, int]:
@@ -470,8 +471,8 @@ async def run_soul_portability_test(
         if hasattr(coord, 'stop_system'):
             await coord.stop_system()
 
-        # Phase 3: 清空并恢复
-        success, restore_count, restored_regions = await phase3_restore(archive_path)
+        # Phase 3: 清空并恢复（返回已恢复记忆的 coordinator）
+        success, restore_count, restored_regions, restored_coord = await phase3_restore(archive_path)
         result.restore_success = success
         result.restore_memories_count = restore_count
         result.brain_regions_restored = restored_regions
@@ -479,8 +480,8 @@ async def run_soul_portability_test(
         if not success:
             return result
 
-        # 重新创建 coordinator 进行测试
-        coord = await create_coordinator()
+        # 使用已恢复记忆的 coordinator（不要重新创建空白的）
+        coord = restored_coord
 
         # Phase 4: 一致性验证
         restored_answers, consistency_rate, identical, semantic_matches = await phase4_consistency(

@@ -9,6 +9,7 @@ from typing import Optional
 from dataclasses import dataclass
 from functools import lru_cache
 from dotenv import load_dotenv
+from src.core.constants import DEFAULT_LLM_MODEL
 
 # Load environment variables once at module import
 _env_loaded = False
@@ -343,7 +344,7 @@ class SystemSettings:
 def get_settings() -> SystemSettings:
     """Centralized application settings sourced from env with sane defaults."""
     # 统一模型配置：默认所有模型都使用同一个，消除模型混乱
-    default_model = get_env("DEFAULT_MODEL", "gpt-4o-mini")
+    default_model = get_env("DEFAULT_MODEL", DEFAULT_LLM_MODEL)
     fast_model = get_env("FAST_MODEL", default_model)
     heavy_model = get_env("HEAVY_MODEL", fast_model)
 

@@ -305,6 +305,9 @@ Return JSON: {{"hallucinate": "Yes" or "No", "explanation": "brief reason"}}"""
 
 async def test_sample(coord, sample, client, idx, total):
     """测试单个样本"""
+    from src.diagnostics.pipeline_tracer import get_tracer
+    _tracer = get_tracer()
+
     conversation = sample.get('conversation', [])
     question = sample.get('question', '')
     preference = sample.get('preference', '')
@@ -322,6 +325,7 @@ async def test_sample(coord, sample, client, idx, total):
     await asyncio.sleep(0.5)
 
     # 提问
+    await _tracer.async_start_query(question, query_type='preference')
     r = await coord.process_user_input(question, context={'skip_memory_store': True, 'evaluation_mode': True})
     response = r.response if hasattr(r, 'response') else str(r)
 
@@ -330,6 +334,7 @@ async def test_sample(coord, sample, client, idx, total):
 
     # 🔥 FIX-001: 反馈循环 - 让系统从错误中学习
     is_correct = (error_type == 'correct')
+    await _tracer.async_end_query(answer=response, correct=is_correct, expected_answer=preference)
     await coord.apply_feedback(
         query_type='preference',
         reward_signal=1.0 if is_correct else 0.0,
@@ -413,6 +418,12 @@ async def main():
         }, f, indent=2, ensure_ascii=False)
 
     print(f"\n结果已保存到: {RESULTS_DIR / f'result_{ts}.json'}")
+
+    # 🔥 Pipeline trace report
+    from src.diagnostics.pipeline_tracer import get_tracer
+    tracer = get_tracer()
+    tracer.print_report()
+    tracer.save_report(str(RESULTS_DIR / f'pipeline_trace_{ts}.json'))
 
 
 if __name__ == '__main__':

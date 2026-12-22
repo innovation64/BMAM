@@ -10,6 +10,8 @@ from datetime import datetime
 import tiktoken
 from ...agents.base import BrainAgent, BrainRegion, AgentMessage
 from ...utils.config import get_logger, get_settings
+from ...utils.token_utils import estimate_tokens as _fallback_estimate
+from ...core.constants import DEFAULT_TOKENIZER_MODEL
 
 logger = get_logger(__name__)
 
@@ -33,9 +35,14 @@ Your role is to:
 
         # Initialize tokenizer for accurate token counting
         try:
-            self.encoding = tiktoken.encoding_for_model("gpt-4")
+            self.encoding = tiktoken.encoding_for_model(
+                DEFAULT_TOKENIZER_MODEL
+            )
         except (KeyError, ValueError) as e:
-            logger.warning(f"Failed to load gpt-4 encoding: {e}, using cl100k_base")
+            logger.warning(
+                f"Failed to load {DEFAULT_TOKENIZER_MODEL} encoding:"
+                f" {e}, using cl100k_base"
+            )
             self.encoding = tiktoken.get_encoding("cl100k_base")
 
     async def process_message(self, message: AgentMessage) -> Dict[str, Any]:
@@ -153,8 +160,7 @@ Your role is to:
             return len(self.encoding.encode(text))
         except (ValueError, TypeError, AttributeError) as e:
             logger.debug(f"Token counting failed: {e}, using fallback estimation")
-            # Fallback estimation: ~4 chars per token
-            return len(text) // 4
+            return _fallback_estimate(text)
 
     def _truncate_to_tokens(self, text: str, max_tokens: int) -> str:
         """Truncate text to specified token count"""

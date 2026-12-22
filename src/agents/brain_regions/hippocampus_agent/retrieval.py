@@ -318,7 +318,8 @@ class RetrievalMixin:
         query: str = None,
         entities: List[str] = None,
         time_range: Dict[str, str] = None,
-        k: int = 10
+        k: int = 10,
+        signal_weights: Dict[str, float] = None
     ) -> Dict[str, Any]:
         """
         搜索情节记忆 - 优化版
@@ -502,7 +503,11 @@ class RetrievalMixin:
             query_embedding = None
             if self.embedding_service:
                 try:
-                    query_embedding = await self.embedding_service.encode_text(query)
+                    # 关键词注入查询 embedding（与存储时一致）
+                    enriched_query = query
+                    if query_entities:
+                        enriched_query = f"{query} [KEYWORDS: {' '.join(e.lower() for e in query_entities[:8])}]"
+                    query_embedding = await self.embedding_service.encode_text(enriched_query)
                     query_embedding = query_embedding.tolist() if hasattr(query_embedding, 'tolist') else query_embedding
                 except (RuntimeError, ValueError) as e:
                     logger.warning(f"Failed to compute query embedding: {e}")
@@ -588,10 +593,26 @@ class RetrievalMixin:
                 #
                 # 公式: base_score = max(signals) + collaborative_boost
 
+                # 🔥 2026-04-11: 前额叶学习的权重真正影响评分
+                # 默认 1.0 (无影响)，当 prefrontal 提供 weights 时生效
+                w_entity = (signal_weights or {}).get('entity_weight', 1.0)
+                w_bm25 = (signal_weights or {}).get('bm25_weight', 1.0)
+                w_semantic = (signal_weights or {}).get('vector_weight', 1.0)
+
+                # 归一化：让默认 1.0 表示"不偏置"
+                if signal_weights and abs(sum([w_entity, w_bm25, w_semantic]) - 1.0) < 0.1:
+                    w_entity = w_entity * 3.0
+                    w_bm25 = w_bm25 * 3.0
+                    w_semantic = w_semantic * 3.0
+
+                # 🔥 实体权重下限保护：防止前额叶学习压低 entity 导致 adversarial
+                # 实体匹配是防止 false attribution 的关键信号
+                w_entity = max(w_entity, 0.8)
+
                 signals = [
-                    ('entity', entity_score),
-                    ('keyword', keyword_score),
-                    ('semantic', semantic_score if query_embedding and mem.embedding else 0.0)
+                    ('entity', entity_score * w_entity),
+                    ('keyword', keyword_score * w_bm25),
+                    ('semantic', (semantic_score if query_embedding and mem.embedding else 0.0) * w_semantic)
                 ]
 
                 # 找最强信号
@@ -699,8 +720,13 @@ class RetrievalMixin:
             results = [{'memory': mem, 'relevance': 0.5} for mem in self.memories]
             results.sort(key=lambda x: x['memory'].timestamp, reverse=True)
 
-        # 限制返回数量（但至少返回所有存储的记忆如果总数<k）
+        # 限制返回数量
         results = results[:k]
+
+        # 上下文展开在检索层引入噪声（adversarial -25%）。
+        # 正确的做法：在答案生成时按需展开，不在检索层混入。
+        # TODO: 在 CapabilityOrchestrator 的 prompt 构建时，对 top-1 clue
+        # 按 event_id 拉取完整对话片段作为 focused context。
 
         search_time = (datetime.now() - start_time).total_seconds() * 1000
 

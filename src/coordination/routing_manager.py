@@ -12,6 +12,12 @@ logger = get_logger(__name__)
 class RoutingManager:
     """Manages routing decisions and query feature analysis"""
 
+    # Phase 3.3b — base magnitude per feedback step for the routing
+    # consumer. Matches legacy ``apply_feedback`` weight_delta for
+    # reward_signal=1.0 (= (1.0 - 0.5) * 0.05). Locked alongside the
+    # consumption matrix in docs/bmam-2/03-plasticity-consumption.md.
+    PLASTICITY_BASE_DELTA = 0.025
+
     def __init__(self, memory_signal_config: Dict[str, Any],
                  pattern_getter_fn, phrases_checker_fn,
                  task_type_keywords_fn, kg_patterns_fn):
@@ -52,8 +58,296 @@ class RoutingManager:
             for strategy in self.strategy_weights.keys()
         }
 
+        # Query-type weights (orthogonal to strategy weights). Updated by
+        # apply_feedback() — one slot per query_type, default 1.0.
+        self.type_weights: Dict[str, float] = {}
+
         # 🔥 NEW: Learning rate for weight updates
         self.learning_rate = 0.1
+
+        # 🔥 2026-03-30: 持久化权重
+        self._weights_path = None
+        try:
+            from ..utils.paths import BMAMPaths
+            self._weights_path = BMAMPaths.DATA_DIR / 'state' / 'routing_weights.json'
+            self._load_persisted_weights()
+        except Exception:
+            pass
+
+
+    def clear_caches(self) -> None:
+        """Scope switch (BMAM-2 §L3): nothing here belongs to a scope. The strategy weights and
+        their performance counters are learned routing parameters over query *types*, persisted
+        globally, and hold no memory content; so a switch leaves them alone. Defined so the
+        coordinator stops warning that isolation may be incomplete (2026-10-06)."""
+        return None
+
+    def _load_persisted_weights(self):
+        """Load strategy weights from disk."""
+        import json
+        if self._weights_path and self._weights_path.exists():
+            try:
+                with open(self._weights_path, 'r') as f:
+                    saved = json.load(f)
+                self.strategy_weights.update(saved.get('weights', {}))
+                self.strategy_performance.update(saved.get('performance', {}))
+                if hasattr(self, 'type_weights'):
+                    self.type_weights.update(saved.get('type_weights', {}))
+                logger.debug(f"Loaded routing weights from {self._weights_path}")
+            except Exception as e:
+                logger.debug(f"Could not load routing weights: {e}")
+
+    def _save_persisted_weights(self):
+        """Save strategy weights to disk."""
+        import json
+        if not self._weights_path:
+            return
+        try:
+            self._weights_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._weights_path, 'w') as f:
+                json.dump({
+                    'weights': self.strategy_weights,
+                    'performance': self.strategy_performance,
+                    'type_weights': getattr(self, 'type_weights', {}),
+                }, f, indent=2)
+        except Exception as e:
+            logger.debug(f"Could not save routing weights: {e}")
+
+    # ----- Phase 6.5a: scope-aware weight adapters --------------------- #
+
+    WEIGHTS_FILENAME = 'routing_weights.json'
+
+    def save_weights(self, resolver) -> bool:
+        """Phase 6.5a: write strategy weights to
+        ``data/<scope>/state/routing_weights.json``."""
+        import json
+        from .scope_paths import ScopePathResolver
+        if not isinstance(resolver, ScopePathResolver):
+            raise TypeError(
+                f'save_weights expected ScopePathResolver, got '
+                f'{type(resolver).__name__}'
+            )
+        path = resolver.path_for('state', self.WEIGHTS_FILENAME)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, 'w') as f:
+                json.dump({
+                    'weights': self.strategy_weights,
+                    'performance': self.strategy_performance,
+                    'type_weights': getattr(self, 'type_weights', {}),
+                }, f, indent=2)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"failed to save routing weights to {path}: {e}")
+            return False
+
+    def load_weights(self, resolver) -> bool:
+        """Phase 6.5a: read strategy weights from new layout, with
+        legacy fallback for the default scope only."""
+        import json
+        from .scope_paths import ScopePathResolver
+        if not isinstance(resolver, ScopePathResolver):
+            raise TypeError(
+                f'load_weights expected ScopePathResolver, got '
+                f'{type(resolver).__name__}'
+            )
+        candidates = [
+            resolver.path_for('state', self.WEIGHTS_FILENAME),
+            *resolver.legacy_paths('state', self.WEIGHTS_FILENAME),
+        ]
+        for p in candidates:
+            if not p.exists():
+                continue
+            try:
+                with open(p, 'r') as f:
+                    saved = json.load(f)
+                self.strategy_weights.update(saved.get('weights', {}))
+                self.strategy_performance.update(saved.get('performance', {}))
+                if hasattr(self, 'type_weights'):
+                    self.type_weights.update(saved.get('type_weights', {}))
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"failed to load routing weights from {p}: {e}")
+        return False
+
+    # ----- Phase 3.3b: PlasticitySignal consumer ---------------------- #
+
+    def attach_plasticity_consumer(
+        self,
+        application_log,
+        *,
+        mode: str = 'strict',
+    ) -> None:
+        """Phase 3.3b — attach the audit-trail-bound consumer.
+
+        When ``mode='strict'`` (the default), direct calls to
+        ``update_type_weight`` are rejected: every weight mutation
+        must go through ``consume_signal`` so a backing
+        ``PlasticityApplication`` is persisted first.
+
+        ``mode='permissive'`` keeps the legacy entry point usable,
+        for benchmarks or transitional callsites that haven't been
+        migrated yet. Phase 3.3c re-evaluates whether permissive
+        mode should be removed.
+        """
+        if mode not in ('strict', 'permissive'):
+            raise ValueError(
+                f"mode must be 'strict' or 'permissive', got {mode!r}"
+            )
+        self._application_log = application_log
+        self._consumer_mode = mode
+        self._in_consume_signal = False
+
+    def detach_plasticity_consumer(self) -> None:
+        self._application_log = None
+        self._consumer_mode = None
+        self._in_consume_signal = False
+
+    def consume_signal(self, signal):
+        """Phase 3.3b — consume one ``PlasticitySignal``.
+
+        Order (locked, see docs/bmam-2/03-plasticity-consumption.md):
+
+          1. Classify band via the pure ``classify_band`` matrix.
+          2. Compute before/after weights and applied_delta.
+          3. Append + flush the ``PlasticityApplication`` record.
+          4. Mutate the live weight (only if band != record_only).
+
+        Step 3 happens BEFORE step 4 so the audit trail is durable
+        even if mutation fails. The inverse (mutate first) would
+        leave Phase 5 rollback unable to reconstruct intent.
+
+        Returns the ``PlasticityApplication`` that was written.
+        """
+        from .plasticity_application import (
+            Band,
+            classify_band,
+            make_application,
+        )
+        from .plasticity_signal import TargetKind
+
+        if getattr(self, '_application_log', None) is None:
+            raise RuntimeError(
+                'consume_signal: no PlasticityApplicationLog attached. '
+                'Call attach_plasticity_consumer(log) first.'
+            )
+
+        band = classify_band(signal)
+        target_id = signal.target.id
+        target_kind = signal.target.kind
+        base_delta = self.PLASTICITY_BASE_DELTA
+
+        # Phase 3.3c-b — dispatch by target.kind.
+        # ROUTE      → self.type_weights (creates missing entries,
+        #              mirror of legacy update_type_weight semantics).
+        # RETRIEVER  → self.strategy_weights (updates known strategies
+        #              only, mirror of legacy update_strategy_weight
+        #              semantics — silently no-ops for unknown ids
+        #              but still writes an audit record).
+        # other      → no weight map; audit-only, mutation skipped.
+        # Phase 3.4+ adds AGENT / MEMORY / COMPRESSION_RULE as
+        # additional dispatch arms.
+        if target_kind == TargetKind.ROUTE:
+            weight_map = self.type_weights
+            can_mutate = True
+        elif target_kind == TargetKind.RETRIEVER:
+            weight_map = self.strategy_weights
+            can_mutate = target_id in weight_map
+        else:
+            weight_map = None
+            can_mutate = False
+
+        before_weight = (
+            float(weight_map.get(target_id, 1.0))
+            if weight_map is not None else 1.0
+        )
+
+        if band == Band.RECORD_ONLY or not can_mutate:
+            raw_delta = 0.0
+            after_weight = before_weight
+            applied_delta = 0.0
+        else:
+            raw_delta = (
+                base_delta * float(signal.polarity) * float(signal.reliability)
+            )
+            after_weight = max(
+                0.5,
+                min(2.0, before_weight + raw_delta * self.learning_rate),
+            )
+            applied_delta = after_weight - before_weight
+
+        application = make_application(
+            scope=signal.scope,
+            signal_id=signal.signal_id,
+            target=signal.target,
+            before_weight=before_weight,
+            after_weight=after_weight,
+            base_delta=base_delta,
+            applied_delta=applied_delta,
+            consumer='routing_manager',
+            band=band,
+        )
+
+        # Step 3 — durable audit BEFORE state mutation.
+        self._application_log.append(application)
+        self._application_log.flush()
+
+        # Step 4 — apply the weight mutation. Skipped for record_only
+        # band, unknown-id RETRIEVER, or unsupported target.kind.
+        if can_mutate and band != Band.RECORD_ONLY:
+            self._in_consume_signal = True
+            try:
+                weight_map[target_id] = after_weight
+                # Legacy ROUTE→strategy mirror: when the query_type
+                # name happens to also be a strategy name
+                # ('temporal' is both a query_type AND a strategy),
+                # mirror the update so legacy callers that conflate
+                # the two still see an effect. Only fires for ROUTE
+                # — for RETRIEVER the mutation is already on
+                # strategy_weights so no mirror is needed.
+                if (
+                    target_kind == TargetKind.ROUTE
+                    and target_id in self.strategy_weights
+                ):
+                    old_s = self.strategy_weights[target_id]
+                    new_s = max(
+                        0.5,
+                        min(2.0, old_s + raw_delta * self.learning_rate),
+                    )
+                    self.strategy_weights[target_id] = new_s
+                self._save_persisted_weights()
+            finally:
+                self._in_consume_signal = False
+
+        logger.debug(
+            f'plasticity_consumer: {signal.source.name} '
+            f'r={signal.reliability:.2f} pol={signal.polarity:+.2f} → '
+            f'{band.value} {target_kind.value}:{target_id} '
+            f'{before_weight:.4f} → {after_weight:.4f} '
+            f'(applied={applied_delta:+.4f})'
+        )
+        return application
+
+    def audit_pending_signals(self, signal_log) -> list:
+        """Phase 3.3b — boot-time orphan detection.
+
+        Reads all signals from ``signal_log`` and all applications
+        from the attached log; returns the list of signal_ids that
+        have no backing application. Each orphan is logged at
+        WARNING. The consumer does NOT auto-apply orphans — that
+        escalation needs Phase 5 review (a poisoned signal source
+        could be amplified by automatic replay).
+        """
+        from .plasticity_application import find_orphan_signals
+        if getattr(self, '_application_log', None) is None:
+            return []
+        orphans = find_orphan_signals(signal_log, self._application_log)
+        for sid in orphans:
+            logger.warning(
+                f'plasticity_consumer: orphan signal {sid} has no backing '
+                f'application — not auto-applying. Phase 5 review required.'
+            )
+        return orphans
 
     def update_strategy_weight(self, strategy: str, delta: float) -> None:
         """
@@ -64,12 +358,75 @@ class RoutingManager:
             strategy: Strategy name
             delta: Weight change (+/-)
         """
+        # Phase 3.3c-b — strict-mode guard. Mirrors the
+        # update_type_weight guard from 3.3b. When a plasticity
+        # consumer is attached in strict mode, every strategy
+        # weight change must go through consume_signal so a backing
+        # PlasticityApplication is persisted first. The guard is
+        # bypassed via _in_consume_signal so consume_signal itself
+        # can still call this helper internally.
+        if (
+            getattr(self, '_application_log', None) is not None
+            and getattr(self, '_consumer_mode', None) == 'strict'
+            and not getattr(self, '_in_consume_signal', False)
+        ):
+            raise RuntimeError(
+                'update_strategy_weight bypass: a plasticity consumer is '
+                'attached in strict mode; weight changes must go through '
+                'RoutingManager.consume_signal(). See '
+                'docs/bmam-2/03-plasticity-consumption.md.'
+            )
         if strategy in self.strategy_weights:
             old_weight = self.strategy_weights[strategy]
             # Clamp weight between 0.5 and 2.0 to prevent extreme bias
             new_weight = max(0.5, min(2.0, old_weight + delta * self.learning_rate))
             self.strategy_weights[strategy] = new_weight
+            self._save_persisted_weights()
             logger.info(f"📊 Strategy weight updated: {strategy} {old_weight:.3f} → {new_weight:.3f}")
+
+    def update_type_weight(self, query_type: str, delta: float) -> None:
+        """
+        Update a query-type weight based on user/environment feedback.
+
+        Query types ('temporal', 'preference', 'factual', 'identity', ...) are
+        orthogonal to retrieval strategies — a 'preference' query may use the
+        'semantic' strategy. We track them in a separate dict so feedback for
+        non-strategy types isn't silently dropped.
+
+        Args:
+            query_type: Query type label
+            delta: Weight change (+/-) before learning_rate scaling
+        """
+        # Phase 3.3b — strict-mode guard. When a plasticity consumer is
+        # attached in strict mode, every weight change must go through
+        # consume_signal() so an audit record is persisted first. The
+        # guard is bypassed via _in_consume_signal so consume_signal
+        # itself can still call this helper internally.
+        if (
+            getattr(self, '_application_log', None) is not None
+            and getattr(self, '_consumer_mode', None) == 'strict'
+            and not getattr(self, '_in_consume_signal', False)
+        ):
+            raise RuntimeError(
+                'update_type_weight bypass: a plasticity consumer is '
+                'attached in strict mode; weight changes must go through '
+                'RoutingManager.consume_signal(). See '
+                'docs/bmam-2/03-plasticity-consumption.md.'
+            )
+        if not query_type:
+            return
+        old_weight = self.type_weights.get(query_type, 1.0)
+        new_weight = max(0.5, min(2.0, old_weight + delta * self.learning_rate))
+        self.type_weights[query_type] = new_weight
+        # If the type name happens to be a known strategy (e.g. 'temporal'),
+        # mirror the update so legacy callers that conflated the two still see
+        # an effect. This is intentional — strategy 'temporal' is what gets
+        # used when query_type is 'temporal'.
+        if query_type in self.strategy_weights:
+            self.update_strategy_weight(query_type, delta)
+        else:
+            self._save_persisted_weights()
+        logger.info(f"📊 Type weight updated: {query_type} {old_weight:.3f} → {new_weight:.3f}")
 
     def record_strategy_outcome(
         self,
@@ -95,6 +452,7 @@ class RoutingManager:
             self.strategy_performance[strategy]['failure'] += 1
         self.strategy_performance[strategy]['total_confidence'] += confidence
 
+        self._save_persisted_weights()
         logger.debug(f"📈 Strategy outcome recorded: {strategy} success={success} conf={confidence:.2f}")
 
     def get_strategy_success_rate(self, strategy: str) -> float:

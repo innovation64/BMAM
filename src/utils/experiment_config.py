@@ -25,6 +25,8 @@ try:
 except ImportError:
     BMAMPaths = None
 
+from src.core.constants import DEFAULT_LLM_MODEL, DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMENSION
+
 
 @dataclass
 class ExperimentConfig:
@@ -43,10 +45,10 @@ class ExperimentConfig:
     numpy_seed: int = 42
 
     # === LLM Configuration ===
-    llm_model: str = "gpt-4o-mini"
+    llm_model: str = DEFAULT_LLM_MODEL
     llm_temperature: float = 0.7
-    embedding_model: str = "text-embedding-3-small"
-    embedding_dimension: int = 1536
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL
+    embedding_dimension: int = DEFAULT_EMBEDDING_DIMENSION
 
     # === Cache Settings ===
     llm_cache_enabled: bool = True
@@ -99,9 +101,9 @@ class ExperimentConfig:
             test_mode=test_mode,
 
             # LLM settings from environment
-            llm_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+            llm_model=os.getenv("OPENAI_MODEL", DEFAULT_LLM_MODEL),
             llm_temperature=float(os.getenv("TEMPERATURE", "0.7")),
-            embedding_model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"),
+            embedding_model=os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
 
             # Random seed
             random_seed=int(os.getenv("RANDOM_SEED", "42")),

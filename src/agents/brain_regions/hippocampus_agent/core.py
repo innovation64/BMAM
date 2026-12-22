@@ -6,6 +6,7 @@ Hippocampus Agent - 海马体智能体
 
 import logging
 import json
+import os
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
@@ -124,7 +125,8 @@ class HippocampusAgentCore(BrainAgent):
 
         # 🔥 Auto-persistence setup (使用 BMAMPaths 统一路径管理)
         self.state_file = BMAMPaths.HIPPOCAMPUS_STATE
-        self._load_state_from_file()
+        # Phase 6.5a: lazy. State hydration via load_state(resolver),
+        # called by BrainInspiredCoordinator.attach_state().
 
         # 🔥 NEW: Track if global sync is needed on first async operation
         self._global_sync_done = False
@@ -183,20 +185,20 @@ class HippocampusAgentCore(BrainAgent):
         Rebuild local memory structures from storage adapter cache
         从存储适配器缓存重建本地记忆结构
         """
-        # Clear existing local structures
-        self.memories.clear()
-        self.memory_dict.clear()
-        self.entity_index.clear()
-        self.time_index.clear()
-        self.event_index.clear()
-        self.entity_action_index.clear()
+        # Clear existing local structures and rebuild atomically
+        async with self._memory_write_lock:
+            self.memories.clear()
+            self.memory_dict.clear()
+            self.entity_index.clear()
+            self.time_index.clear()
+            self.event_index.clear()
+            self.entity_action_index.clear()
 
-        # Rebuild from cache
-        for memory_id, memory_dict in self.storage_adapter._local_cache.items():
-            memory = self._dict_to_memory(memory_dict)
-            self.memories.append(memory)
-            self.memory_dict[memory.id] = memory
-            self._update_indexes(memory)
+            for memory_id, memory_dict in self.storage_adapter._local_cache.items():
+                memory = self._dict_to_memory(memory_dict)
+                self.memories.append(memory)
+                self.memory_dict[memory.id] = memory
+                self._update_indexes(memory)
 
         logger.info(f"✅ Rebuilt {len(self.memories)} memories from global cache")
 
@@ -345,9 +347,15 @@ class HippocampusAgentCore(BrainAgent):
 
         return {'error': f'Unknown action: {action}'}
 
-    def export_state(self) -> Dict[str, Any]:
+    def export_state(self, include_embeddings: bool = True) -> Dict[str, Any]:
         """
         Export hippocampus state to JSON-serializable format for BMA archive.
+
+        include_embeddings=False (the per-scope state file, 2026-10-06): a 4096-float embedding is
+        ~100 KB of JSON per memory, so the state of a scope with a few hundred memories ran to tens of
+        MB and was rewritten synchronously after every store. The vectors live in the key-value
+        store's keys (memory_keys.vector) and are put back on load; the file keeps only the memories
+        and the indices.
 
         Returns:
             Dict containing all episodic memories and indices
@@ -366,7 +374,7 @@ class HippocampusAgentCore(BrainAgent):
                 'emotion_tags': mem.emotion_tags,
                 'emotion_intensity': mem.emotion_intensity,
                 'metadata': mem.metadata,
-                'embedding': mem.embedding,  # May be None
+                'embedding': mem.embedding if include_embeddings else None,
                 'event_id': mem.event_id,
                 'speaker': mem.speaker
             })
@@ -394,7 +402,76 @@ class HippocampusAgentCore(BrainAgent):
         logger.info(f"✅ Exported HippocampusAgent state: {len(memories_data)} memories")
         return state
 
-    def load_state(self, state: Dict[str, Any]) -> bool:
+    # ----- Phase 6.5a: scope-aware load/save adapters ------------------ #
+
+    STATE_FILENAME = 'hippocampus_state.json'
+
+    def load_state(self, source) -> bool:
+        """Polymorphic load — Phase 6.5a accepts ScopePathResolver
+        OR a state dict (legacy MemoryArchiveManager API)."""
+        from src.coordination.scope_paths import ScopePathResolver
+        if isinstance(source, ScopePathResolver):
+            return self._load_state_from_resolver(source)
+        if isinstance(source, dict):
+            return self._load_state_from_dict(source)
+        raise TypeError(
+            f'load_state expected dict or ScopePathResolver, '
+            f'got {type(source).__name__}'
+        )
+
+    def _load_state_from_resolver(self, resolver) -> bool:
+        import json
+        # 2026-10-06: the per-store auto-save (_save_state_to_file) wrote to the scope-less
+        # BMAMPaths.HIPPOCAMPUS_STATE, so an owner scope's state never reached its own file and came
+        # back empty after every restart. From here on the auto-save follows the attached scope.
+        self.state_file = resolver.path_for('state', self.STATE_FILENAME)
+        candidates = [
+            resolver.path_for('state', self.STATE_FILENAME),
+            *resolver.legacy_paths('state', self.STATE_FILENAME),
+        ]
+        for p in candidates:
+            if not p.exists():
+                continue
+            try:
+                with open(p, 'r') as f:
+                    state = json.load(f)
+                if self._load_state_from_dict(state):
+                    logger.info(f"✅ Hippocampus loaded state from {p}")
+                    return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"failed to load hippocampus state from {p}: {e}")
+        return False
+
+    def save_state(self, resolver) -> bool:
+        """Phase 6.5a: write state to data/<scope>/state/hippocampus_state.json."""
+        import json
+        from src.coordination.scope_paths import ScopePathResolver
+        if not isinstance(resolver, ScopePathResolver):
+            raise TypeError(
+                f'save_state expected ScopePathResolver, got '
+                f'{type(resolver).__name__}'
+            )
+        path = resolver.path_for('state', self.STATE_FILENAME)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + '.tmp')
+            with open(tmp, 'w') as f:
+                json.dump(self.export_state(include_embeddings=False), f, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"failed to save hippocampus state to {path}: {e}")
+            return False
+
+    def clear_caches(self) -> None:
+        """Phase 6.3 / 6.5a: reset in-memory state on attach."""
+        self.memories.clear()
+        self.memory_dict.clear()
+        self.entity_index.clear()
+        self.time_index.clear()
+        self.event_index.clear()
+
+    def _load_state_from_dict(self, state: Dict[str, Any]) -> bool:
         """
         Load hippocampus state from exported data.
 
@@ -410,7 +487,7 @@ class HippocampusAgentCore(BrainAgent):
                 logger.error(f"❌ Invalid brain region: {state.get('brain_region')}")
                 return False
 
-            # Clear current state
+            # Clear current state (load_state runs at init, no concurrent access)
             self.memories.clear()
             self.memory_dict.clear()
             self.entity_index.clear()
@@ -422,8 +499,12 @@ class HippocampusAgentCore(BrainAgent):
             self.capacity = state.get('capacity', self.capacity)
             self.current_event_id = state.get('current_event_id')
 
-            # Restore memories
+            # Restore memories. Embeddings are no longer kept in the file: they come back from the
+            # key-value store's keys when it is attached (memory_keys.vector), else stay None.
+            vectors = self._stored_vectors()
             for mem_data in state.get('memories', []):
+                if mem_data.get('embedding') is None and mem_data['id'] in vectors:
+                    mem_data['embedding'] = vectors[mem_data['id']]
                 memory = EpisodicMemory(
                     id=mem_data['id'],
                     content=mem_data['content'],
@@ -439,7 +520,6 @@ class HippocampusAgentCore(BrainAgent):
                     event_id=mem_data.get('event_id'),
                     speaker=mem_data.get('speaker')
                 )
-
                 self.memories.append(memory)
                 self.memory_dict[memory.id] = memory
 
@@ -457,8 +537,15 @@ class HippocampusAgentCore(BrainAgent):
 
             # 🔥 2025-12-13: 同步到KV存储（如果启用）
             if self.memory_store:
+                # 2026-10-12: the store files each memory under its own uuid (hippocampus id in
+                # details.original_id), so writing every loaded memory back under its hippocampus id made
+                # a second row of each: after the 10-06 state rebuild alice held 340 rows for 172 memories,
+                # and one memory could fill two places of a top-k. Only memories the store lacks are written.
+                stored = self._stored_ids()
                 synced = 0
                 for memory in self.memories:
+                    if memory.id in stored:
+                        continue
                     try:
                         # 使用同步版本避免协程问题
                         self.memory_store.store_memory_sync(
@@ -481,6 +568,68 @@ class HippocampusAgentCore(BrainAgent):
         except Exception as e:
             logger.error(f"❌ Failed to load HippocampusAgent state: {e}")
             return False
+
+    def _stored_ids(self) -> set:
+        """Every id the attached key-value store already holds: row ids and the hippocampus ids kept in
+        their details.original_id (empty when there is no store or it cannot be read)."""
+        store = self.memory_store
+        if store is None:
+            return set()
+        try:
+            if hasattr(store, 'ensure_keys_loaded'):
+                store.ensure_keys_loaded()
+            keys = getattr(getattr(store, 'key_store', None), 'keys', {}) or {}
+            if not keys:
+                return set()
+            rows = store.value_store.batch_retrieve(list(keys)) if getattr(store, 'value_store', None) else {}
+            out = set(keys)
+            for row in rows.values():
+                details = (row or {}).get('details')
+                if isinstance(details, str):
+                    try:
+                        details = json.loads(details)
+                    except ValueError:
+                        details = {}
+                if (details or {}).get('original_id'):
+                    out.add(str(details['original_id']))
+            return out
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"could not read stored ids before the KV sync: {e}")
+            return set()
+
+    def _stored_vectors(self) -> Dict[str, List[float]]:
+        """hippocampus memory id -> embedding, from the attached key-value store (empty when none).
+
+        The store gives each row its own uuid and keeps the hippocampus id in details.original_id,
+        so the vectors (memory_keys.vector) are mapped back through the rows' details."""
+        store = self.memory_store
+        if store is None:
+            return {}
+        try:
+            if hasattr(store, 'ensure_keys_loaded'):
+                store.ensure_keys_loaded()
+            keys = getattr(getattr(store, 'key_store', None), 'keys', {}) or {}
+            if not keys:
+                return {}
+            rows = store.value_store.batch_retrieve(list(keys)) if getattr(store, 'value_store', None) else {}
+            out: Dict[str, List[float]] = {}
+            for row_id, entry in keys.items():
+                vec = getattr(entry, 'vector_key', None)
+                if vec is None:
+                    continue
+                details = (rows.get(row_id) or {}).get('details')
+                if isinstance(details, str):
+                    try:
+                        details = json.loads(details)
+                    except ValueError:
+                        details = {}
+                hid = str((details or {}).get('original_id') or row_id)
+                out[hid] = vec.tolist() if hasattr(vec, 'tolist') else list(vec)
+                out.setdefault(row_id, out[hid])
+            return out
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"could not read stored vectors for hippocampus rehydration: {e}")
+            return {}
 
     def _load_state_from_file(self):
         """Auto-load state from JSON file on startup using StorageCoordinator"""
@@ -511,11 +660,12 @@ class HippocampusAgentCore(BrainAgent):
             # Ensure data directory exists
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
-            state = self.export_state()
+            state = self.export_state(include_embeddings=False)
 
-            # 使用存储协调器进行安全写入（自动处理ndarray等类型）
+            # 使用存储协调器进行安全写入（自动处理ndarray等类型）. No per-write backup copy: with
+            # embeddings in the file a scope's backups ran to 10 x 14 MB (2026-10-05).
             coordinator = get_storage_coordinator()
-            success = coordinator.safe_json_dump(state, str(self.state_file), create_backup=True)
+            success = coordinator.safe_json_dump(state, str(self.state_file), create_backup=False)
 
             if success:
                 logger.debug(f"✅ Hippocampus state saved to {self.state_file}")
@@ -572,6 +722,9 @@ class HippocampusAgentCore(BrainAgent):
         解决问题：Hippocampus从JSON加载的历史记忆没有索引到FAISS VectorDB，
         导致语义检索返回0结果。
 
+        Uses a persistent sync ledger file to track which hippocampus memory IDs
+        have already been synced, preventing duplicate vectors on restart.
+
         Args:
             memory_system: 全局记忆系统实例（如未提供则使用storage_adapter的）
             batch_size: 每批处理的记忆数量
@@ -588,12 +741,21 @@ class HippocampusAgentCore(BrainAgent):
         skipped = 0
         failed = 0
 
-        # 获取VectorDB中已有的memory_ids
-        existing_ids = set(ms.vector_db.reverse_mapping.keys()) if hasattr(ms, 'vector_db') else set()
-        logger.info(f"🔄 Starting VectorDB sync: {len(self.memories)} local memories, {len(existing_ids)} already in VectorDB")
+        # Load persistent sync ledger (tracks which hippocampus IDs are already synced)
+        import json as _json
+        ledger_path = Path(BMAMPaths.DATA_DIR) / "memory" / "sync_ledger.json"
+        synced_ids = set()
+        try:
+            if ledger_path.exists():
+                synced_ids = set(_json.loads(ledger_path.read_text()))
+                logger.info(f"📋 Loaded sync ledger: {len(synced_ids)} previously synced IDs")
+        except Exception as e:
+            logger.warning(f"Failed to load sync ledger: {e}")
+
+        logger.info(f"🔄 Starting VectorDB sync: {len(self.memories)} local memories, {len(synced_ids)} already synced")
 
         # 分批处理
-        memories_to_sync = [m for m in self.memories if m.id not in existing_ids]
+        memories_to_sync = [m for m in self.memories if m.id not in synced_ids]
         total_to_sync = len(memories_to_sync)
 
         if total_to_sync == 0:
@@ -621,6 +783,7 @@ class HippocampusAgentCore(BrainAgent):
                     }
 
                     # 存储到全局系统（会自动生成embedding并索引到FAISS）
+                    # _skip_index_save=True: defer FAISS save to batch boundary
                     result_id = await ms.store_memory(
                         content=memory.content,
                         memory_type="episodic",
@@ -635,11 +798,13 @@ class HippocampusAgentCore(BrainAgent):
                             'speaker': memory.speaker,
                             'timestamp': memory.timestamp.isoformat() if memory.timestamp else None
                         },
-                        embedding=memory.embedding
+                        embedding=memory.embedding,
+                        _skip_index_save=True
                     )
 
                     if result_id:
                         synced += 1
+                        synced_ids.add(memory.id)
                     else:
                         failed += 1
 
@@ -647,9 +812,14 @@ class HippocampusAgentCore(BrainAgent):
                     logger.warning(f"Failed to sync memory {memory.id}: {e}")
                     failed += 1
 
-            # 每批次后保存索引
+            # 每批次后保存索引 + 更新ledger
             if hasattr(ms, 'vector_db'):
                 ms.vector_db.save_index()
+            try:
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                ledger_path.write_text(_json.dumps(list(synced_ids)))
+            except Exception as e:
+                logger.warning(f"Failed to save sync ledger: {e}")
 
             logger.info(f"📊 VectorDB sync progress: {synced}/{total_to_sync} synced, {failed} failed")
 

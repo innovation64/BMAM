@@ -95,7 +95,8 @@ class EmotionModulator:
             调整后的分数
         """
         # 1. 情绪显著性效应: 高情绪记忆更容易被检索
-        salience_boost = emotion_intensity * 0.2
+        # Task 3.2: Reduced from 0.2 to 0.15 to prevent over-boosting
+        salience_boost = emotion_intensity * 0.15
 
         # 2. 🔥 2025-12-16: 情绪一致性效应 (Mood Congruency)
         # 当前情绪与记忆情绪一致时，检索增强 - "悲伤时更易想起悲伤的事"
@@ -161,17 +162,8 @@ class EmotionModulator:
 
     def _fuzzy_match_emotion(self, emotion: str) -> Optional[tuple]:
         """模糊匹配情绪到最接近的已知类别"""
-        # 简单的关键词匹配
-        emotion_keywords = {
-            'happy': ['happy', 'joy', 'glad', 'pleased', 'delighted'],
-            'sad': ['sad', 'unhappy', 'sorrowful', 'melancholy', 'down'],
-            'angry': ['angry', 'mad', 'furious', 'irritated', 'annoyed'],
-            'anxious': ['anxious', 'worried', 'nervous', 'uneasy'],
-            'excited': ['excited', 'thrilled', 'enthusiastic', 'eager'],
-            'calm': ['calm', 'serene', 'tranquil', 'composed'],
-            'fearful': ['fear', 'afraid', 'scared', 'terrified'],
-            'surprised': ['surprised', 'shocked', 'amazed', 'astonished'],
-        }
+        from ..utils.emotion_utils import get_emotion_keywords
+        emotion_keywords = get_emotion_keywords()
 
         for base_emotion, keywords in emotion_keywords.items():
             if any(kw in emotion for kw in keywords):

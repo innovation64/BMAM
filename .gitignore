@@ -179,3 +179,8 @@ docs/tech_debt/
 
 backups/
 evaluation/checkpoints/
+
+# Node.js
+node_modules/
+src/ui/web_ui_server/frontend/.npm-cache/
+*.bak-*

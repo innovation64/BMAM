@@ -23,6 +23,8 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from enum import Enum
 
+from src.core.constants import DEFAULT_LLM_MODEL
+
 logger = logging.getLogger(__name__)
 
 
@@ -95,7 +97,7 @@ class AIEvaluator:
 
     def __init__(
         self,
-        evaluator_model: str = "gpt-4o-mini",
+        evaluator_model: str = DEFAULT_LLM_MODEL,
         strict_mode: bool = False
     ):
         """
@@ -539,7 +541,7 @@ class FeedbackLoopTester:
 
 
 # 便捷函数
-def get_ai_evaluator(model: str = "gpt-4o-mini") -> AIEvaluator:
+def get_ai_evaluator(model: str = DEFAULT_LLM_MODEL) -> AIEvaluator:
     """获取 AI 评估器实例"""
     return AIEvaluator(evaluator_model=model)
 
@@ -548,7 +550,7 @@ async def quick_evaluate(
     question: str,
     bmam_answer: str,
     ground_truth: str,
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_LLM_MODEL
 ) -> Tuple[EvaluationResult, SimulatedFeedback]:
     """
     快速评估单个 QA

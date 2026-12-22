@@ -6,7 +6,7 @@ Tests for Dependency Injection Container
 import pytest
 import threading
 from typing import Protocol
-from BMAM.src.core.container import (
+from src.core.container import (
     Container,
     ContainerScope,
     Lifecycle,

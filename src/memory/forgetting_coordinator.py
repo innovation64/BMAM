@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime
 import logging
 
+from ..core.config import get_config  # 🔥 Task 1.5: Centralized config
+
 logger = logging.getLogger(__name__)
 
 
@@ -381,12 +383,13 @@ class ForgettingCoordinator:
         # Emotion factor (inverted)
         emotion_factor = 1.0 - advice.emotion_intensity
         
-        # Weighted average
+        # Weighted average (weights from centralized config)
+        _fcfg = get_config().forgetting
         forgettability = (
-            importance_factor * 0.4 +  # Importance is key
-            access_factor * 0.3 +       # Access frequency matters
-            age_factor * 0.2 +          # Age contributes
-            emotion_factor * 0.1        # Emotion is minor factor
+            importance_factor * _fcfg.importance_weight +  # Importance is key
+            access_factor * _fcfg.access_weight +          # Access frequency matters
+            age_factor * _fcfg.age_weight +                # Age contributes
+            emotion_factor * _fcfg.emotion_weight          # Emotion factor
         )
         
         return forgettability

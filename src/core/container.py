@@ -108,7 +108,8 @@ class Container:
         self,
         interface: Type[T],
         implementation: Type[T] = None,
-        lifecycle: Lifecycle = Lifecycle.SINGLETON
+        lifecycle: Lifecycle = Lifecycle.SINGLETON,
+        factory: Callable = None
     ) -> 'Container':
         """
         Register a type mapping
@@ -118,6 +119,7 @@ class Container:
             interface: Interface type or abstract class / 接口类型或抽象类
             implementation: Concrete implementation class / 具体实现类
             lifecycle: Instance lifecycle strategy / 实例生命周期策略
+            factory: Optional factory callable / 可选的工厂函数
 
         Returns:
             Self for fluent chaining / 返回自身以支持链式调用
@@ -126,6 +128,7 @@ class Container:
             self._registrations[interface] = Registration(
                 interface=interface,
                 implementation=implementation,
+                factory=factory,
                 lifecycle=lifecycle
             )
         return self
@@ -292,3 +295,136 @@ def reset_container():
     global _global_container
     with _container_lock:
         _global_container = None
+
+
+# ---------------------------------------------------------------------------
+# BMContainer: Lightweight name-based Dependency Injection Container
+# 轻量级基于名称的依赖注入容器
+# ---------------------------------------------------------------------------
+
+class BMContainer:
+    """
+    Lightweight DI container using string names as keys.
+    轻量级依赖注入容器，使用字符串名称作为键。
+
+    Designed to coexist with the existing type-based Container.
+    Provides simple register/resolve semantics for wiring
+    components together without relying on global singletons.
+
+    Example::
+
+        container = BMContainer()
+        container.register('config', my_config)
+        container.register('soul_state', my_soul_state)
+
+        cfg = container.resolve('config')
+        assert container.has('soul_state')
+
+        container.reset()  # clear all for test isolation
+    """
+
+    def __init__(self) -> None:
+        self._components: Dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    # -- public API --------------------------------------------------
+
+    def register(self, name: str, instance: Any) -> None:
+        """
+        Register a component instance under *name*.
+        注册一个组件实例。
+
+        Args:
+            name: Unique string key for the component.
+            instance: The object to store.
+
+        Raises:
+            TypeError: If *name* is not a string.
+        """
+        if not isinstance(name, str):
+            raise TypeError(
+                f"name must be a string, got {type(name).__name__}"
+            )
+        with self._lock:
+            self._components[name] = instance
+
+    def resolve(self, name: str) -> Any:
+        """
+        Retrieve a previously registered component.
+        获取已注册的组件。
+
+        Args:
+            name: The key used during registration.
+
+        Returns:
+            The registered instance.
+
+        Raises:
+            KeyError: If *name* was never registered.
+        """
+        with self._lock:
+            if name not in self._components:
+                raise KeyError(
+                    f"Component '{name}' is not registered "
+                    f"in BMContainer"
+                )
+            return self._components[name]
+
+    def has(self, name: str) -> bool:
+        """
+        Check whether *name* is registered.
+        检查组件是否已注册。
+        """
+        with self._lock:
+            return name in self._components
+
+    def reset(self) -> None:
+        """
+        Clear all registrations (useful for test isolation).
+        清除所有注册（用于测试隔离）。
+        """
+        with self._lock:
+            self._components.clear()
+
+    def __len__(self) -> int:
+        """Return the number of registered components."""
+        with self._lock:
+            return len(self._components)
+
+    def __repr__(self) -> str:
+        with self._lock:
+            names = list(self._components.keys())
+        return (
+            f"BMContainer(components={names})"
+        )
+
+
+# -- Module-level singleton access for BMContainer --
+
+_bm_container_instance: Optional[BMContainer] = None
+_bm_container_lock = threading.Lock()
+
+
+def get_bm_container() -> BMContainer:
+    """
+    Get or create the global BMContainer singleton.
+    获取或创建全局 BMContainer 单例。
+    """
+    global _bm_container_instance
+    if _bm_container_instance is None:
+        with _bm_container_lock:
+            if _bm_container_instance is None:
+                _bm_container_instance = BMContainer()
+    return _bm_container_instance
+
+
+def reset_bm_container() -> None:
+    """
+    Reset the global BMContainer (for testing).
+    重置全局 BMContainer（用于测试）。
+    """
+    global _bm_container_instance
+    with _bm_container_lock:
+        if _bm_container_instance is not None:
+            _bm_container_instance.reset()
+        _bm_container_instance = None

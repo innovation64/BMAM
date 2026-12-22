@@ -132,7 +132,8 @@ class MemoryReasoningChain:
         self,
         query: str,
         max_memories: int = 20,
-        include_kg: bool = True
+        include_kg: bool = True,
+        pre_retrieved_memories: list = None
     ) -> ReasoningChain:
         """
         跨所有存储位置检索并构建推理链
@@ -147,6 +148,7 @@ class MemoryReasoningChain:
             query: 查询字符串
             max_memories: 最大记忆数量
             include_kg: 是否包含KG信息
+            pre_retrieved_memories: 预检索的记忆列表（跳过重复检索）
 
         Returns:
             ReasoningChain: 完整推理链
@@ -155,29 +157,32 @@ class MemoryReasoningChain:
 
         logger.info(f"Building reasoning chain for query: '{query[:50]}...'")
 
-        # Step 1: Use coordinator's unified retrieval (避免重复实现检索)
+        # Step 1: Use pre-retrieved memories or coordinator's unified retrieval
         raw_memories = []
         all_memories = []
 
-        if self.memory_coordinator:
+        # 🔥 2026-04-04: 优先使用预检索的记忆，避免与 BrainInspiredRetrieval 重复
+        if pre_retrieved_memories:
+            raw_memories = pre_retrieved_memories
+            all_memories = [
+                self._convert_to_fragment(m, source=m.get('source', 'pre_retrieved'))
+                for m in raw_memories
+            ]
+            logger.info(f"🧠 Using {len(all_memories)} pre-retrieved memories for reasoning chain")
+
+        elif self.memory_coordinator:
             # 🔥 Phase 3 Integration: Use cross_region_retrieval for parallel + resonance
             try:
                 logger.info(f"🧠 Using MemoryCoordinator.cross_region_retrieval() for parallel multi-region retrieval")
 
-                # cross_region_retrieval() provides:
-                # - Parallel retrieval from 5 brain regions (asyncio.gather)
-                # - Resonance scoring (cross-region memories ranked higher)
-                # - Thalamus dynamic gating integration (selective activation)
-                # - Emotional boost (Amygdala memories weighted)
                 raw_memories = await self.memory_coordinator.cross_region_retrieval(
                     query=query,
-                    top_k=max_memories * 2,  # Retrieve more for reasoning chain construction
-                    activation_plan=None  # Use default: activate all regions
+                    top_k=max_memories * 2,
+                    activation_plan=None
                 )
 
                 logger.info(f"🧠 Retrieved {len(raw_memories)} memories with resonance scoring")
 
-                # Convert to MemoryFragment format
                 all_memories = [
                     self._convert_to_fragment(m, source=m.get('_meta', {}).get('regions', ['coordinator'])[0] if '_meta' in m else 'coordinator')
                     for m in raw_memories
@@ -188,7 +193,6 @@ class MemoryReasoningChain:
                 import traceback
                 logger.warning(f"Traceback: {traceback.format_exc()}")
 
-                # Fallback to smart_retrieve if cross_region_retrieval fails
                 try:
                     raw_memories = await self.memory_coordinator.smart_retrieve(
                         query=query,
@@ -395,6 +399,27 @@ class MemoryReasoningChain:
             logger.warning(f"Failed to retrieve from KG: {e}")
             return []
 
+    def _extract_event_time(self, metadata: dict, fallback_timestamp: Any) -> Any:
+        """
+        从 metadata 提取 event_time，优先于 storage timestamp。
+
+        存储路径会写入 metadata['event_time']（ISO 格式字符串），
+        这是从对话内容中提取的真实事件时间。fallback_timestamp 通常是
+        存储时间，只在 event_time 不存在时使用。
+        """
+        if not metadata:
+            return fallback_timestamp
+        event_time = metadata.get('event_time')
+        if event_time:
+            if isinstance(event_time, datetime):
+                return event_time
+            if isinstance(event_time, str):
+                try:
+                    return datetime.fromisoformat(event_time.replace('Z', '+00:00'))
+                except (ValueError, TypeError):
+                    pass
+        return fallback_timestamp
+
     def _normalize_timestamp(self, timestamp: Any) -> datetime:
         """
         规范化时间戳为 datetime 对象
@@ -433,7 +458,11 @@ class MemoryReasoningChain:
         # Handle different memory formats
         if hasattr(memory, 'id'):
             # EpisodicMemory or similar
-            raw_timestamp = memory.timestamp if hasattr(memory, 'timestamp') else None
+            # 🔥 P0-2: 优先使用 metadata['event_time'] 而非 storage timestamp
+            meta = memory.metadata if hasattr(memory, 'metadata') else {}
+            raw_timestamp = self._extract_event_time(
+                meta, memory.timestamp if hasattr(memory, 'timestamp') else None
+            )
             return MemoryFragment(
                 id=memory.id,
                 content=memory.content if hasattr(memory, 'content') else str(memory),
@@ -442,19 +471,24 @@ class MemoryReasoningChain:
                 entities=memory.entities if hasattr(memory, 'entities') else [],
                 importance=memory.importance if hasattr(memory, 'importance') else 0.5,
                 embedding=memory.embedding if hasattr(memory, 'embedding') else None,
-                metadata=memory.metadata if hasattr(memory, 'metadata') else {}
+                metadata=meta
             )
         elif isinstance(memory, dict):
             # Dict format
+            # 🔥 P0-2: 优先使用 metadata['event_time'] 而非 storage timestamp
+            meta = memory.get('metadata', {}) or {}
+            raw_timestamp = self._extract_event_time(
+                meta, memory.get('timestamp')
+            )
             return MemoryFragment(
                 id=memory.get('id', memory.get('memory_id', str(hash(str(memory))))),
                 content=memory.get('content', memory.get('text', str(memory))),
-                timestamp=self._normalize_timestamp(memory.get('timestamp')),
+                timestamp=self._normalize_timestamp(raw_timestamp),
                 source=source,
                 entities=memory.get('entities', []),
                 importance=memory.get('importance', 0.5),
                 embedding=memory.get('embedding'),
-                metadata=memory.get('metadata', {})
+                metadata=meta
             )
         else:
             # Fallback
@@ -636,19 +670,22 @@ class MemoryReasoningChain:
     async def answer_with_reasoning_chain(
         self,
         question: str,
-        max_memories: int = 20
+        max_memories: int = 20,
+        pre_retrieved_memories: list = None
     ) -> Dict[str, Any]:
         """
         使用推理链回答问题
 
         完整的类脑推理流程：
-        1. 跨区域检索记忆
+        1. 跨区域检索记忆（或使用预检索结果）
         2. 构建推理链
         3. LLM综合推理生成答案
 
         Args:
             question: 问题
             max_memories: 最大记忆数量
+            pre_retrieved_memories: 🔥 2026-04-04: 预检索的记忆列表，
+                避免与 BrainInspiredRetrieval 重复检索
 
         Returns:
             Dict包含answer, reasoning_chain, confidence等
@@ -657,7 +694,8 @@ class MemoryReasoningChain:
         chain = await self.retrieve_with_reasoning_chain(
             query=question,
             max_memories=max_memories,
-            include_kg=True
+            include_kg=True,
+            pre_retrieved_memories=pre_retrieved_memories
         )
 
         # Step 2: Synthesize answer using LLM

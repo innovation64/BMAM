@@ -92,21 +92,43 @@ class TemporalReasoningMixin:
                 else:
                     continue
 
-                # 🔥 2025-12-12: 计算内容与查询的相关性分数
+                # 🔥 2026-04-03: 用 embedding 相似度替代关键词匹配
+                # 关键词匹配无法区分 "Caroline went to LGBTQ group" vs
+                # "Caroline gave a speech" — 都包含 "Caroline" 但是不同事件。
+                # embedding 能捕捉语义区别。
                 content_lower = content.lower()
-                # 关键词匹配得分
-                keyword_matches = sum(1 for w in query_words_set if w in content_lower)
-                # 🔥 修正: 真正的相邻短语匹配（保留原始顺序）
-                phrase_bonus = 0
-                for phrase_len in [4, 3, 2]:
-                    if len(query_tokens) >= phrase_len:
-                        for i in range(len(query_tokens) - phrase_len + 1):
-                            # 构建相邻短语
-                            phrase = ' '.join(query_tokens[i:i+phrase_len])
-                            if phrase in content_lower:
-                                phrase_bonus += phrase_len * 0.5
+                relevance_score = 0.0
 
-                relevance_score = keyword_matches + phrase_bonus
+                # 首先尝试 embedding 相似度（最准确）
+                mem_embedding = None
+                if isinstance(mem, dict):
+                    mem_embedding = mem.get('embedding')
+                    if not mem_embedding:
+                        mem_embedding = (mem.get('metadata') or {}).get('embedding')
+                else:
+                    mem_embedding = getattr(mem, 'embedding', None)
+
+                if mem_embedding and hasattr(self, '_query_embedding_cache'):
+                    try:
+                        import numpy as np
+                        q_vec = np.array(self._query_embedding_cache)
+                        m_vec = np.array(mem_embedding)
+                        cos_sim = float(np.dot(q_vec, m_vec) / (np.linalg.norm(q_vec) * np.linalg.norm(m_vec) + 1e-8))
+                        relevance_score = cos_sim * 10.0  # 归一化到和关键词分类似的尺度
+                    except Exception:
+                        pass
+
+                # embedding 不可用时回退到关键词匹配
+                if relevance_score == 0.0:
+                    keyword_matches = sum(1 for w in query_words_set if w in content_lower)
+                    phrase_bonus = 0
+                    for phrase_len in [4, 3, 2]:
+                        if len(query_tokens) >= phrase_len:
+                            for i in range(len(query_tokens) - phrase_len + 1):
+                                phrase = ' '.join(query_tokens[i:i+phrase_len])
+                                if phrase in content_lower:
+                                    phrase_bonus += phrase_len * 0.5
+                    relevance_score = keyword_matches + phrase_bonus
 
                 # 🔥 2025-12-27 FIX: 细粒度置信度映射（替代二元判断）
                 # 问题：之前是1.0或0.0的二元判断，无法区分不同提取方法的可靠性
@@ -140,9 +162,7 @@ class TemporalReasoningMixin:
         if not candidates:
             return None
 
-        # 🔥 2025-12-16 修复: 优先选择高置信度提取方法的记忆
-        # 排序优先级: extraction_confidence (高/低) > relevance_score
-        # 这确保 "yesterday" (relative) 优先于 "recently" (context_approximate)
+        # 🔥 2025-12-16: 排序优先级: extraction_confidence > relevance_score
         candidates.sort(key=lambda x: (x['extraction_confidence'], x['relevance_score']), reverse=True)
         best = candidates[0]
 
@@ -211,6 +231,12 @@ class TemporalReasoningMixin:
             Dict with answer/confidence if StoryArc has relevant event, None otherwise
         """
         if not STORY_ARC_AVAILABLE:
+            return None
+        from src import story as _story
+        if _story.enabled():
+            # 2026-10-12: v1 keeps one process-wide timeline (get_story_arc_manager is a singleton), so in a
+            # multi-scope service the owner's events reached every scope, guests' included. With v2 on, v1 is
+            # neither written nor read.
             return None
 
         try:
@@ -372,6 +398,15 @@ class TemporalReasoningMixin:
         ])
         expects_time = 'what time' in query_lower
 
+        # 🔥 2026-04-03: 缓存查询 embedding 供 metadata reasoning 使用
+        self._query_embedding_cache = None
+        if hippocampus and hasattr(hippocampus, 'embedding_service') and hippocampus.embedding_service:
+            try:
+                qe = await hippocampus.embedding_service.encode_text(query)
+                self._query_embedding_cache = qe.tolist() if hasattr(qe, 'tolist') else qe
+            except Exception:
+                pass
+
         # 🔥 2025-12-11 重构: 优先使用 metadata.event_time（存储时已计算好）
         # 但对于 duration 问题，跳过直接的 metadata 日期返回
         if not (expects_count or expects_duration or expects_time):
@@ -417,7 +452,7 @@ Available Evidence (organized by brain regions):
 
 Task: {"Calculate DURATION between two dates/events" if is_duration_query else "Calculate ABSOLUTE DATE from relative time references"} using CROSS-MEMORY reasoning.
 
-{'🔥 DURATION CALCULATION MODE:' if is_duration_query else '🔥 DATE CALCULATION MODE - MUST RETURN ABSOLUTE DATE (e.g., \"7 May 2023\"), NOT RELATIVE TIME!'}
+{'🔥 DURATION CALCULATION MODE:' if is_duration_query else '🔥 DATE CALCULATION MODE - MUST RETURN ABSOLUTE DATE (e.g., 7 May 2023), NOT RELATIVE TIME!'}
 
 {'Step 1 - Identify Time Points:' if is_duration_query else 'Step 1 - Find Conversation Date (查询海马体):'}
 {'''Look for TWO time references:
@@ -496,8 +531,8 @@ Output JSON only:
     "relative_time": "extracted word like 'yesterday', 'last week', etc. (or null if explicit date given)",
     "calculation_steps": "SHOW YOUR MATH: '8 May 2023' - 'yesterday' (1 day) = '7 May 2023'",
     "calculated_date": "result of subtraction{' or null if duration query' if is_duration_query else ''} - THIS IS YOUR ANSWER",
-    "duration": "{('extracted or calculated duration (e.g., \'4 years\')' if is_duration_query else 'null')}",
-    "answer": "{('duration like \'4 years\' or \'17 days\'' if is_duration_query else 'THE CALCULATED DATE (must differ from conversation_date if relative time was used!)')}",
+    "duration": "{("extracted or calculated duration (e.g., '4 years')" if is_duration_query else 'null')}",
+    "answer": "{("duration like '4 years' or '17 days'" if is_duration_query else 'THE CALCULATED DATE (must differ from conversation_date if relative time was used!)')}",
     "confidence": 0.0-1.0,
     "verification": "Is answer different from conversation_date when relative_time was used? YES/NO - if NO, recalculate!",
     "reasoning_chain": ["Step 1: conversation_date = X", "Step 2: relative_time = Y means -Z days", "Step 3: X - Z = ANSWER"],

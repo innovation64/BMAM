@@ -186,8 +186,13 @@ Return JSON: {{"label": "CORRECT" or "WRONG"}}"""
 
 async def test_sample(coord, sample, client):
     """测试单个样本"""
+    from src.diagnostics.pipeline_tracer import get_tracer
+    _tracer = get_tracer()
+
     q = sample['question']
     gold = sample['answer']
+    qtype = sample.get('question_type', 'unknown')
+    await _tracer.async_start_query(q, query_type=qtype)
 
     r = await coord.process_user_input(q, context={'skip_memory_store': True, 'evaluation_mode': True})
     gen = r.response if hasattr(r, 'response') else str(r)
@@ -197,6 +202,7 @@ async def test_sample(coord, sample, client):
     else:
         ok = str(gold).lower() in str(gen).lower()
 
+    await _tracer.async_end_query(answer=gen, correct=ok, expected_answer=str(gold))
     return ok, gen
 
 
@@ -366,6 +372,12 @@ async def main():
         }, f, indent=2, ensure_ascii=False)
 
     print(f"\n结果已保存到: {RESULTS_DIR / f'result_{ts}.json'}")
+
+    # 🔥 Pipeline trace report
+    from src.diagnostics.pipeline_tracer import get_tracer
+    tracer = get_tracer()
+    tracer.print_report()
+    tracer.save_report(str(RESULTS_DIR / f'pipeline_trace_{ts}.json'))
 
     # 🔥 清理checkpoint
     checkpoint.clear()

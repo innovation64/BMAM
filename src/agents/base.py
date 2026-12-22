@@ -76,6 +76,7 @@ class BrainAgent(ABC):
         self.response_cache: OrderedDict[str, str] = OrderedDict()
         self._fallback_cache_size = self.settings.fallback_cache_size
         self.lock = asyncio.Lock()
+        self._memory_write_lock = asyncio.Lock()  # 保护 self.memories / self.memory_dict 的写操作
         self.execution_log = []  # 统一执行日志
         
         # Brain-inspired properties
@@ -102,6 +103,13 @@ class BrainAgent(ABC):
     async def process_message(self, message: AgentMessage) -> Dict[str, Any]:
         """Process incoming message - to be implemented by subclasses"""
         raise NotImplementedError
+
+    def _build_messages(self, prompt: str, context: Dict[str, Any] = None) -> list:
+        """One system message only: chat templates such as Qwen3 reject a second system message (400)."""
+        system = self.system_prompt
+        if context:
+            system += "\n\nContext: " + json.dumps(context, indent=2, default=str)
+        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     
     async def call_llm(self, prompt: str, context: Dict[str, Any] = None, max_tokens: int = None, temperature: float = None, quick_fail: bool = False, system_prompt: str = None) -> str:
         """统一的LLM调用接口 - 集成限流、统一重试策略和错误处理 + 语义缓存"""
@@ -150,13 +158,7 @@ class BrainAgent(ABC):
                     from ..services.shared_openai_client import shared_client_manager
                     client = await shared_client_manager.get_chat_client()
                     
-                    messages = [{"role": "system", "content": self.system_prompt}]
-                    
-                    if context:
-                        context_str = json.dumps(context, indent=2, default=str)
-                        messages.append({"role": "system", "content": f"Context: {context_str}"})
-                    
-                    messages.append({"role": "user", "content": prompt})
+                    messages = self._build_messages(prompt, context)
                     
                     # 统一参数设置
                     actual_max_tokens = max_tokens if max_tokens is not None else int(get_env("MAX_TOKENS", "1500"))

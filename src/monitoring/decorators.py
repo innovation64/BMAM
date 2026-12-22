@@ -45,7 +45,7 @@ def track_brain_region_activation(
                 # 计算处理时间
                 processing_time_ms = (time.time() - start_time) * 1000
 
-                # 记录激活
+                # 记录激活 (use async version to avoid blocking event loop)
                 metadata = {
                     'success': True,
                     'result_type': type(result).__name__
@@ -53,7 +53,7 @@ def track_brain_region_activation(
                 if isinstance(result, (list, dict)):
                     metadata['result_count'] = len(result)
 
-                collector.record_activation(
+                await collector.async_record_activation(
                     region=region,
                     operation=op_name,
                     input_source=input_source,
@@ -67,7 +67,7 @@ def track_brain_region_activation(
             except Exception as e:
                 # 即使失败也记录
                 processing_time_ms = (time.time() - start_time) * 1000
-                collector.record_activation(
+                await collector.async_record_activation(
                     region=region,
                     operation=op_name,
                     input_source=input_source,
@@ -141,9 +141,9 @@ def track_collaboration(*regions: str):
         async def async_wrapper(*args, **kwargs):
             collector = get_global_metrics_collector()
 
-            # 记录协作开始
+            # 记录协作开始 (use async version to avoid blocking event loop)
             for region in regions:
-                collector.record_activation(
+                await collector.async_record_activation(
                     region=region,
                     operation=f'collaboration_{func.__name__}',
                     input_source='collaboration',

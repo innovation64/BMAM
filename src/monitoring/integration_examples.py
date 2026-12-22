@@ -280,16 +280,16 @@ async def usage_example():
     ]
 
     for query in queries:
-        collector.start_new_query()
+        await collector.async_start_new_query()
         result = await coordinator.complex_query_processing(query)
         print(f"Query: {query}")
         print(f"Result: {result}\n")
 
     # 导出指标
-    collector.export_to_json('data/memory_system_metrics.json')
+    await collector.async_export_to_json('data/memory_system_metrics.json')
 
     # 打印摘要
-    print(collector.get_summary_report())
+    print(await collector.async_get_summary_report())
 
 
 # ============================================================================
@@ -304,14 +304,14 @@ async def manual_tracking_example():
     collector = get_global_metrics_collector()
 
     # 开始新查询
-    collector.start_new_query()
+    await collector.async_start_new_query()
 
     # 海马体检索
     start_time = time.time()
     memories = []  # 实际检索逻辑
     processing_time = (time.time() - start_time) * 1000
 
-    collector.record_activation(
+    await collector.async_record_activation(
         region='hippocampus',
         operation='retrieve',
         input_source='user_query',
@@ -325,7 +325,7 @@ async def manual_tracking_example():
     inference = {}  # 实际推理逻辑
     processing_time = (time.time() - start_time) * 1000
 
-    collector.record_activation(
+    await collector.async_record_activation(
         region='prefrontal',
         operation='reason',
         input_source='user_query',
@@ -335,4 +335,4 @@ async def manual_tracking_example():
     )
 
     # 导出指标
-    collector.export_to_json('data/memory_system_metrics.json')
+    await collector.async_export_to_json('data/memory_system_metrics.json')

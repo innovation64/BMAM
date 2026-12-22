@@ -17,6 +17,11 @@ import openai
 from openai import AsyncOpenAI
 import numpy as np
 from ..utils.config import get_logger, get_env, get_absolute_path
+from ..core.constants import (
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_EMBEDDING_MAX_LENGTH,
+)
 from .shared_openai_client import shared_client_manager
 
 logger = get_logger(__name__)
@@ -28,7 +33,16 @@ class EmbeddingFailureError(Exception):
 class EmbeddingCache:
     """嵌入向量缓存 - 内置实现（优化版）"""
 
-    def __init__(self, cache_dir: str = None, max_size: int = 10000, ttl_hours: int = 24):
+    def __init__(self, cache_dir: str = None, max_size: int = 10000, ttl_hours: int = 24,
+                 *, legacy_paths=None):
+        """Phase 6.5b: ``legacy_paths`` is an optional list of
+        embeddings.json paths consulted on load if the primary
+        ``cache_file`` is missing. The default-scope
+        ScopePathResolver feeds this with the historical
+        ``data/cache/embedding/embeddings.json`` location so a
+        coordinator upgrading from a pre-Phase-6 build still
+        finds its cached embeddings.
+        """
         # 使用 BMAMPaths 支持并行测试
         if cache_dir is None:
             from src.utils.paths import BMAMPaths
@@ -36,44 +50,154 @@ class EmbeddingCache:
         self.cache_dir = get_absolute_path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_file = self.cache_dir / "embeddings.json"
+        # 2026-10-06: the cache used to be rewritten as one JSON file (96 MB for 1300 entries) whenever
+        # 10 embeddings had accumulated or 5 minutes had passed since the last save. The rewrite ran on
+        # the event loop and took 2-3.5 s, during which every search in flight missed its deadline: in
+        # production logs all 18 slow recalls in three days were "the first search after >= 5 minutes of
+        # quiet". Now each new embedding is appended as one line to embeddings.jsonl (about 1 ms); the
+        # snapshot (embeddings.json) is rewritten only at load, at force_save() and, in a thread, when
+        # the log has grown past COMPACT_AFTER lines.
+        self.log_file = self.cache_dir / "embeddings.jsonl"
+        self._legacy_paths = [Path(p) for p in (legacy_paths or [])]
         self.max_size = max_size
         self.ttl = timedelta(hours=ttl_hours)
         self._cache = {}
+        self._log_lines = 0
+        self._compacting = False
+        # before _load_cache: folding the log in clears it (2026-10-12: it did not exist yet, so every
+        # load that folded something logged "Failed to save cache")
+        self._pending_writes = {}          # appended to the log but not yet in the snapshot (for get_stats)
         self._load_cache()
-
-        # 优化：批量写入
-        self._pending_writes = {}
-        self._write_threshold = 10  # 累积10个再写入
-        self._last_save_time = datetime.now()
-        self._save_interval = timedelta(minutes=5)  # 每5分钟强制保存一次
 
         # 统计
         self.hit_count = 0
         self.miss_count = 0
-    
+
+    COMPACT_AFTER = 2000
+
     def _get_cache_key(self, text: str) -> str:
         """生成缓存键"""
         return hashlib.md5(text.encode()).hexdigest()
-    
+
     def _load_cache(self):
-        """加载缓存"""
-        if self.cache_file.exists():
+        """加载缓存. Phase 6.5b: also consults
+        ``self._legacy_paths`` when the primary cache_file is
+        missing. Then the append log is replayed over the snapshot
+        (later lines win) and, if it held anything, folded in.
+        """
+        candidates = [self.cache_file, *self._legacy_paths]
+        for path in candidates:
+            if not path.exists():
+                continue
             try:
-                with open(self.cache_file, 'r') as f:
+                with open(path, 'r') as f:
                     data = json.load(f)
                     self._cache = data.get('cache', {})
+                logger.debug(f"Loaded {len(self._cache)} embeddings from {path}")
+                break
             except Exception as e:
-                logger.warning(f"Failed to load cache: {e}")
+                logger.warning(f"Failed to load cache from {path}: {e}")
                 self._cache = {}
-    
-    def _save_cache(self):
-        """保存缓存"""
+        replayed = self._replay_log()
+        # 2026-10-12: expired entries were only dropped when looked up, so the snapshot kept all of them
+        # (in one deployment, 96 MB of entries expired for days, read in full at every start).
+        expired = self._drop_expired()
+        if replayed or expired:
+            logger.info(f"Embedding cache: folded {replayed} appended entries into the snapshot, "
+                        f"dropped {expired} expired")
+            self._write_snapshot()
+
+    def _drop_expired(self) -> int:
+        now = datetime.now()
+        dead = []
+        for k, e in self._cache.items():
+            try:
+                if datetime.fromisoformat(e['timestamp']) + self.ttl <= now:
+                    dead.append(k)
+            except (KeyError, TypeError, ValueError):
+                dead.append(k)
+        for k in dead:
+            del self._cache[k]
+        return len(dead)
+
+    def _replay_log(self) -> int:
+        n = 0
+        if not self.log_file.exists():
+            return 0
         try:
-            with open(self.cache_file, 'w') as f:
-                json.dump({'cache': self._cache}, f)
+            with open(self.log_file, 'r') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        self._cache[rec['k']] = rec['e']
+                        n += 1
+                    except (ValueError, KeyError, TypeError):
+                        continue        # a line cut short by a crash: the snapshot still has everything before it
+        except OSError as e:
+            logger.warning(f"Failed to replay embedding log {self.log_file}: {e}")
+        self._log_lines = n
+        return n
+
+    def _append(self, key: str, entry: Dict[str, Any]) -> None:
+        try:
+            with open(self.log_file, 'a') as f:
+                f.write(json.dumps({'k': key, 'e': entry}) + '\n')
+            self._log_lines += 1
+        except OSError as e:
+            logger.warning(f"Failed to append to embedding log: {e}")
+
+    def _write_snapshot(self, cache: Optional[Dict[str, Any]] = None) -> None:
+        """Rewrite embeddings.json from `cache` (default: the live dict) and empty the log. Atomic."""
+        try:
+            tmp = self.cache_file.with_suffix('.json.tmp')
+            with open(tmp, 'w') as f:
+                json.dump({'cache': cache if cache is not None else self._cache}, f)
+            os.replace(tmp, self.cache_file)
+            open(self.log_file, 'w').close()
+            self._log_lines = 0
+            self._pending_writes.clear()
         except Exception as e:
             logger.warning(f"Failed to save cache: {e}")
-    
+
+    def _save_cache(self):
+        """保存缓存 (full snapshot, synchronous)"""
+        self._write_snapshot()
+
+    def _compact_in_background(self) -> None:
+        """Snapshot a copy of the dict off the event loop; new entries keep going to the log meanwhile,
+        and those lines are preserved: the log is only truncated up to what the copy contains."""
+        if self._compacting:
+            return
+        self._compacting = True
+        snapshot = dict(self._cache)
+        keep_from = self._log_lines
+
+        def work():
+            try:
+                tmp = self.cache_file.with_suffix('.json.tmp')
+                with open(tmp, 'w') as f:
+                    json.dump({'cache': snapshot}, f)
+                os.replace(tmp, self.cache_file)
+                # drop the log lines the snapshot covers, keep the ones appended since
+                try:
+                    with open(self.log_file, 'r') as f:
+                        rest = f.readlines()[keep_from:]
+                    with open(self.log_file, 'w') as f:
+                        f.writelines(rest)
+                    self._log_lines = len(rest)
+                except OSError:
+                    pass
+                self._pending_writes.clear()
+            except Exception as e:
+                logger.warning(f"Embedding cache compaction failed: {e}")
+            finally:
+                self._compacting = False
+        import threading
+        threading.Thread(target=work, name="embedding-cache-compact", daemon=True).start()
+
     def get(self, text: str) -> Optional[List[float]]:
         """获取缓存的嵌入"""
         key = self._get_cache_key(text)
@@ -89,7 +213,7 @@ class EmbeddingCache:
         return None
     
     def put(self, text: str, embedding: List[float]):
-        """存储嵌入到缓存（批量写入优化）"""
+        """存储嵌入到缓存：内存里更新，磁盘上追加一行"""
         key = self._get_cache_key(text)
         entry = {
             'embedding': embedding,
@@ -98,23 +222,16 @@ class EmbeddingCache:
 
         self._cache[key] = entry
         self._pending_writes[key] = entry
+        self._append(key, entry)
 
         # 简单的LRU清理
         if len(self._cache) > self.max_size:
             oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k]['timestamp'])
             del self._cache[oldest_key]
 
-        # 批量写入：累积到阈值或超过时间间隔才保存
-        should_save = (
-            len(self._pending_writes) >= self._write_threshold or
-            datetime.now() - self._last_save_time >= self._save_interval
-        )
+        if self._log_lines >= self.COMPACT_AFTER:
+            self._compact_in_background()
 
-        if should_save:
-            self._save_cache()
-            self._pending_writes.clear()
-            self._last_save_time = datetime.now()
-    
     def get_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""
         total = self.hit_count + self.miss_count
@@ -130,11 +247,9 @@ class EmbeddingCache:
         }
 
     def force_save(self):
-        """强制保存缓存（用于优雅关闭）"""
-        if self._pending_writes:
-            self._save_cache()
-            self._pending_writes.clear()
-            logger.info(f"Force saved embedding cache with {len(self._cache)} entries")
+        """强制保存缓存（用于优雅关闭）: full snapshot, log emptied"""
+        self._save_cache()
+        logger.info(f"Force saved embedding cache with {len(self._cache)} entries")
 
     async def get_embedding(self, text: str, compute_func):
         """获取嵌入向量，使用缓存或计算新的"""
@@ -192,9 +307,13 @@ class OpenAIEmbeddingService:
     def __init__(self, use_cache: bool = True):
         # 使用共享客户端管理器，避免多个实例创建重复连接
         # 移除客户端缓存，每次调用时动态获取避免跨事件循环问题
-        self.model = get_env("EMBEDDING_MODEL", "text-embedding-3-small")
-        self.dimension = int(get_env("EMBEDDING_DIMENSION", "1536"))
-        self.max_length = int(get_env("EMBEDDING_MAX_LENGTH", "8191"))
+        self.model = get_env("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+        self.dimension = int(get_env(
+            "EMBEDDING_DIMENSION", str(DEFAULT_EMBEDDING_DIMENSION)
+        ))
+        self.max_length = int(get_env(
+            "EMBEDDING_MAX_LENGTH", str(DEFAULT_EMBEDDING_MAX_LENGTH)
+        ))
         
         # Initialize built-in cache
         self.use_cache = use_cache
@@ -312,6 +431,23 @@ class OpenAIEmbeddingService:
             # 不再返回fallback向量，而是抛出异常，防止污染FAISS
             raise EmbeddingFailureError(f"OpenAI embedding failed: {error_msg}") from e
     
+    async def encode_media(self, text: str, image: str) -> np.ndarray:
+        """One vector for a picture, or for words and a picture together.
+
+        ``image`` is a data: URL (or anything else the embedding server accepts as an image).
+        This needs a multimodal embedding server that takes ``{"text": ..., "image": ...}``
+        input items (e.g. a Qwen3-VL-Embedding gateway); a text-only server rejects the request
+        and the caller falls back to ``encode_text``. Not cached: the key would be the image.
+        """
+        item: Dict[str, Any] = {"image": image}
+        if text and text.strip():
+            item["text"] = text[:self.max_length]
+        client = await shared_client_manager.get_embedding_client()
+        response = await client.embeddings.create(
+            model=self.model, input=[item], dimensions=self.dimension,
+        )
+        return np.array(response.data[0].embedding, dtype=np.float32)
+
     async def encode_batch(self, texts: List[str], batch_size: int = 100) -> List[np.ndarray]:
         """
         Encode multiple texts in batches with caching support

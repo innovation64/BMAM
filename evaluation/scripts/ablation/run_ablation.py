@@ -20,7 +20,14 @@ BMAM 消融实验脚本 v2.0
    - no_consolidation: 禁用记忆巩固
    - no_hrm: 禁用层次记忆管理
 
-3. 极端消融 (基线对比):
+3. 成对组合消融 (验证协同效应):
+   - no_prefrontal_temporal: 禁用前额叶+颞叶
+   - no_hippocampus_amygdala: 禁用海马体+杏仁核
+   - no_hippocampus_temporal: 禁用海马体+颞叶
+   - no_amygdala_prefrontal: 禁用杏仁核+前额叶
+   - no_kg_story_arc: 禁用KG+StoryArc
+
+4. 极端消融 (基线对比):
    - hippocampus_only: 仅保留海马体基础记忆
    - vector_only: 仅向量检索 (类RAG基线)
 
@@ -29,6 +36,7 @@ BMAM 消融实验脚本 v2.0
   python run_ablation.py --ablations full no_story_arc no_kg  # 指定消融
   python run_ablation.py --brain-regions             # 仅脑区消融
   python run_ablation.py --components                 # 仅功能模块消融
+  python run_ablation.py --pairwise                   # 仅成对组合消融 (验证协同)
   python run_ablation.py --groups 1                   # 测试1组 (快速验证)
   python run_ablation.py --groups 3                   # 测试3组 (平衡)
   python run_ablation.py --groups 10                  # 测试全部10组
@@ -257,8 +265,9 @@ async def run_locomo_ablation(
                                 f"[Event] {spk}: {it[0]}", ts, spk, 0.8
                             )
 
-            # 等待巩固
-            await asyncio.sleep(2)
+            # 巩固在后台渐进运行，不在评测时强行触发
+            # （强行全量巩固引入 LLM 摘要噪声，拉低 multi-hop -8%）
+            await asyncio.sleep(1)
 
             # 测试 QA
             sample_correct = 0
@@ -383,6 +392,8 @@ async def main():
                        help='仅运行脑区消融')
     parser.add_argument('--components', action='store_true',
                        help='仅运行功能模块消融')
+    parser.add_argument('--pairwise', action='store_true',
+                       help='仅运行成对组合消融 (验证组件协同效应)')
     parser.add_argument('--groups', type=int, default=1,
                        help='测试组数 (1-10)')
     parser.add_argument('--list', action='store_true',
@@ -423,6 +434,15 @@ async def main():
             get_ablation_config('no_kg'),
             get_ablation_config('no_hybrid_retrieval'),
             get_ablation_config('no_consolidation'),
+        ]
+    elif args.pairwise:
+        configs_to_run = [
+            get_ablation_config('full'),
+            get_ablation_config('no_prefrontal_temporal'),
+            get_ablation_config('no_hippocampus_amygdala'),
+            get_ablation_config('no_hippocampus_temporal'),
+            get_ablation_config('no_amygdala_prefrontal'),
+            get_ablation_config('no_kg_story_arc'),
         ]
     else:
         # 默认: 完整 + 主要消融

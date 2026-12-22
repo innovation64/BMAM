@@ -71,15 +71,25 @@ class MemoryVersionManager:
         self,
         coordinator=None,
         data_dir: Path = None,
-        auto_save_enabled: bool = True
+        auto_save_enabled: bool = True,
+        *,
+        legacy_current_dirs=None,
+        legacy_checkpoints_dirs=None,
     ):
         """
         Initialize Version Manager
 
         Args:
             coordinator: BrainInspiredCoordinator instance
-            data_dir: Data directory (default: BMAMPaths.DATA_DIR)
+            data_dir: Data directory. Phase 6.5a passes
+                ``resolver.root`` (i.e. data/<scope>/) so the
+                manager's current/ and checkpoints/ live under
+                the scope.
             auto_save_enabled: Enable auto-save after each processing
+            legacy_current_dirs: Phase 6.5a — additional read-only
+                directories consulted on first attach. Default-scope
+                ScopePathResolver feeds historical ``data/current/``.
+            legacy_checkpoints_dirs: same for ``data/checkpoints/``.
         """
         # 🔥 使用 BMAMPaths 统一路径管理
         from ..utils.paths import BMAMPaths
@@ -93,6 +103,14 @@ class MemoryVersionManager:
         self.current_dir = self.data_dir / "current"
         self.checkpoints_dir = self.data_dir / "checkpoints"
         self.checkpoints_index_path = self.checkpoints_dir / "checkpoints.index.json"
+
+        # Phase 6.5a: legacy roots for default-scope back-compat.
+        self._legacy_current_dirs = [
+            Path(p) for p in (legacy_current_dirs or [])
+        ]
+        self._legacy_checkpoints_dirs = [
+            Path(p) for p in (legacy_checkpoints_dirs or [])
+        ]
 
         # Ensure directories exist
         self.current_dir.mkdir(parents=True, exist_ok=True)
@@ -470,32 +488,40 @@ class MemoryVersionManager:
         return None
 
     def _load_checkpoints_index(self) -> List[MemoryCheckpoint]:
-        """Load checkpoints index from file"""
-        if not self.checkpoints_index_path.exists():
-            return []
+        """Load checkpoints index from file. Phase 6.5a: also
+        consults ``self._legacy_checkpoints_dirs`` if the primary
+        index is missing.
+        """
+        candidates = [self.checkpoints_index_path]
+        for legacy_dir in self._legacy_checkpoints_dirs:
+            candidates.append(legacy_dir / 'checkpoints.index.json')
 
-        try:
-            with open(self.checkpoints_index_path, 'r') as f:
-                data = json.load(f)
+        for path in candidates:
+            if not path.exists():
+                continue
+            try:
+                with open(path, 'r') as f:
+                    data = json.load(f)
 
-            checkpoints = []
-            for cp_data in data.get('checkpoints', []):
-                checkpoint = MemoryCheckpoint(
-                    name=cp_data['name'],
-                    archive_path=Path(cp_data['archive_path']),
-                    created_at=datetime.fromisoformat(cp_data['created_at']),
-                    description=cp_data.get('description', ''),
-                    tags=cp_data.get('tags', []),
-                    memory_count=cp_data.get('memory_count', 0),
-                    is_current=cp_data.get('is_current', False)
-                )
-                checkpoints.append(checkpoint)
+                checkpoints = []
+                for cp_data in data.get('checkpoints', []):
+                    checkpoint = MemoryCheckpoint(
+                        name=cp_data['name'],
+                        archive_path=Path(cp_data['archive_path']),
+                        created_at=datetime.fromisoformat(cp_data['created_at']),
+                        description=cp_data.get('description', ''),
+                        tags=cp_data.get('tags', []),
+                        memory_count=cp_data.get('memory_count', 0),
+                        is_current=cp_data.get('is_current', False)
+                    )
+                    checkpoints.append(checkpoint)
 
-            return checkpoints
+                logger.info(f"📂 Loaded {len(checkpoints)} checkpoints from {path}")
+                return checkpoints
 
-        except Exception as e:
-            logger.error(f"Failed to load checkpoints index: {e}")
-            return []
+            except Exception as e:
+                logger.error(f"Failed to load checkpoints index from {path}: {e}")
+        return []
 
     def _save_checkpoints_index(self) -> None:
         """Save checkpoints index to file"""

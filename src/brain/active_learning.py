@@ -96,7 +96,7 @@ class ActiveLearningManager:
         question_content = await self._generate_question_llm(query, current_response, topic)
         
         logger.info(f"🤔 Active Learning: Generated question about '{topic}' (confidence: {confidence:.2f})")
-        self.soul_state.add_thought(f"Generated clarification question: {question_content}")
+        await self.soul_state.async_add_thought(f"Generated clarification question: {question_content}")
         
         return GeneratedQuestion(
             content=question_content,

@@ -89,13 +89,19 @@ class UserPortraitManager:
     - 置信度计算
     """
 
-    def __init__(self, storage_path: Path):
+    def __init__(self, storage_path: Path, *, legacy_paths=None):
         """
         Args:
             storage_path: 用户肖像存储路径 (e.g., data/user_portraits.json)
+            legacy_paths: Phase 6.5e.1 — optional list of legacy
+                user_portraits.json paths consulted when the
+                primary file is missing. Default-scope
+                ScopePathResolver feeds this with the historical
+                ``data/user_portraits.json`` location.
         """
-        self.storage_path = storage_path
+        self.storage_path = Path(storage_path)
         self.cache: Dict[str, UserPortrait] = {}  # user_id → Portrait
+        self._legacy_paths = [Path(p) for p in (legacy_paths or [])]
 
         # 创建存储目录
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,24 +110,41 @@ class UserPortraitManager:
         self._load_all_portraits()
 
     def _load_all_portraits(self):
-        """从磁盘加载所有用户肖像"""
-        if not self.storage_path.exists():
-            logger.info(f"No existing user portraits found at {self.storage_path}")
-            return
+        """从磁盘加载所有用户肖像. Phase 6.5e.1: also consults
+        legacy paths when the primary storage file is missing."""
+        candidates = [self.storage_path, *self._legacy_paths]
+        for path in candidates:
+            if not path.exists():
+                continue
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                for user_id, portrait_dict in data.items():
+                    portrait = UserPortrait(**portrait_dict)
+                    self.cache[user_id] = portrait
+                logger.info(
+                    f"Loaded {len(self.cache)} user portraits from {path}"
+                )
+                return
+            except Exception as e:
+                logger.error(f"Failed to load user portraits from {path}: {e}")
+                self.cache.clear()
 
-        try:
-            with open(self.storage_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-
-            for user_id, portrait_dict in data.items():
-                # 转换为UserPortrait对象
-                portrait = UserPortrait(**portrait_dict)
-                self.cache[user_id] = portrait
-
-            logger.info(f"Loaded {len(self.cache)} user portraits from {self.storage_path}")
-
-        except Exception as e:
-            logger.error(f"Failed to load user portraits: {e}")
+    def rebind(self, storage_path: Path, *, legacy_paths=None) -> None:
+        """Phase 6.5e.1: retarget the manager at a new storage
+        path. Drops the in-memory cache so a coordinator scope
+        switch cannot leak prior-scope portraits, then reloads
+        from the new path (with optional legacy fallback for
+        the default scope only).
+        """
+        self.cache.clear()
+        self.storage_path = Path(storage_path)
+        self._legacy_paths = [Path(p) for p in (legacy_paths or [])]
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        self._load_all_portraits()
+        logger.debug(
+            f"UserPortraitManager rebound: {self.storage_path}"
+        )
 
     def _save_all_portraits(self):
         """保存所有用户肖像到磁盘"""

@@ -14,7 +14,7 @@ Usage:
     from src import coordination
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Brain-Inspired AI Team"
 __description__ = "A neuroscience-inspired 12-agent memory system with OpenAI and FAISS integration"
 

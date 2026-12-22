@@ -9,6 +9,29 @@ from datetime import datetime
 
 from ..utils.config import get_logger
 
+# BMAM-2 Phase 3.3c-c: Site 1 (personalization) and Site 2
+# (history-driven) emit PlasticitySignals and delegate consumption
+# to RoutingManager.consume_signal — no more direct
+# update_strategy_weight calls. See
+# docs/bmam-2/03-plasticity-consumption-3.3c-mapping.md.
+from .plasticity_signal import (
+    PlasticitySignal,
+    SignalSource,
+    SignalTarget,
+    TargetKind,
+    make_signal,
+)
+
+
+# Phase 3.3c-c — saturation threshold for Site 2 history-driven
+# signals. ENVIRONMENT cap is 0.5; we ramp reliability linearly with
+# sample count up to that cap. Below saturation the signal classifies
+# as record_only; at saturation it is user_scope (the matrix already
+# bars ENVIRONMENT from global). Mapping note §Site 2 picks 200 as
+# the saturation count based on the existing recent-history window.
+_HISTORY_SATURATION_N = 200
+
+
 logger = get_logger(__name__)
 
 
@@ -30,6 +53,8 @@ class LearningManager:
         """
         self.continuous_learner = continuous_learner
         self.conflict_detector = conflict_detector
+        # Off by default: see _resolve_conflict_automatically, Strategy 1.
+        self.supersede_temporal_conflicts = False
         self.brain_network = brain_network
         self.hippocampus = hippocampus
         self.routing_manager = routing_manager  # 🔥 NEW
@@ -44,6 +69,212 @@ class LearningManager:
         self.retrieval_history: List[Dict[str, Any]] = []
         self._max_history_size = 1000
 
+
+    # ----- Phase 3.3c-c: PlasticitySignal emission helpers ------------ #
+
+    def _current_scope_id(self) -> str:
+        """Return the active scope_id, or 'default' if no coordinator
+        attached / no scope bound yet. Mirrors the logic the
+        coordinator's _build_feedback_signal uses."""
+        coord = self._coordinator
+        if coord is None:
+            return 'default'
+        try:
+            sp = getattr(coord, '_scope_paths', None)
+            if sp is not None:
+                return sp.scope_id
+        except Exception:  # noqa: BLE001
+            pass
+        return 'default'
+
+    def _build_personalization_signal(
+        self, *, strategy: str, polarity: float = +1.0,
+    ) -> Optional[PlasticitySignal]:
+        """Site 1 — HEURISTIC personalization-likes signal.
+
+        Per the 3.3c mapping (§Site 1), personalization is a
+        derived rule from a preferences feature. Reliability is
+        pinned at the HEURISTIC cap (0.3). The matrix override
+        forces band=record_only at any reliability ≤ 0.3, so this
+        signal NEVER produces a global mutation by construction.
+        """
+        try:
+            return make_signal(
+                scope=self._current_scope_id(),
+                source=SignalSource.HEURISTIC,
+                reliability=0.3,
+                target=SignalTarget(kind=TargetKind.RETRIEVER, id=strategy),
+                polarity=polarity,
+                evidence=['personalization', 'likes'],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"_build_personalization_signal: {e}")
+            return None
+
+    def _build_history_signal(
+        self,
+        *,
+        strategy: str,
+        sample_count: int,
+        success_rate: float,
+        avg_confidence: float,
+    ) -> Optional[PlasticitySignal]:
+        """Site 2 — ENVIRONMENT history-driven signal.
+
+        Per the 3.3c mapping (§Site 2):
+          reliability = min(0.5, sample_count / SATURATION_N)
+          polarity    = sign(success_rate - 0.5) clamped to [-1, +1]
+
+        ENVIRONMENT cap is 0.5 (matrix). Below saturation the
+        signal classifies as record_only (audit-only). At
+        saturation it's user_scope. The matrix bars ENVIRONMENT
+        from global at any reliability, so no telemetry signal can
+        ever drive a global routing-weight mutation.
+        """
+        reliability = min(0.5, sample_count / float(_HISTORY_SATURATION_N))
+        rate_delta = success_rate - 0.5
+        # Map [-0.5, +0.5] → [-1, +1]; clamp defensively.
+        polarity = max(-1.0, min(1.0, rate_delta * 2.0))
+        # Avoid polarity=0 producing a never-applied audit record
+        # that's indistinguishable from the eligible-but-zero case.
+        # If success_rate is exactly 0.5, skip emitting altogether
+        # (caller handles None).
+        if abs(polarity) < 1e-9:
+            return None
+        try:
+            return make_signal(
+                scope=self._current_scope_id(),
+                source=SignalSource.ENVIRONMENT,
+                reliability=reliability,
+                target=SignalTarget(kind=TargetKind.RETRIEVER, id=strategy),
+                polarity=polarity,
+                evidence=[
+                    f'history:N={sample_count}',
+                    f'success_rate={success_rate:.2f}',
+                    f'avg_conf={avg_confidence:.2f}',
+                ],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"_build_history_signal: {e}")
+            return None
+
+    def emit_consolidation_feedback(self) -> bool:
+        """Phase 3.3c-d Site 3 — public hook for
+        ``adaptive_memory_shaping`` consolidation feedback.
+
+        Builds a HEURISTIC PlasticitySignal at r=0.3 (the cap)
+        targeting ``RETRIEVER:hybrid`` with positive polarity and
+        routes through the audit-bound consumer. The matrix
+        override forces band=record_only at any HEURISTIC
+        reliability — consolidation feedback can NEVER produce a
+        global strategy mutation by construction.
+
+        Called from ``adaptive_memory_shaping`` when a memory was
+        strengthened during a consolidation cycle. Single-shot
+        per consolidation. Returns True if consumed, False if
+        consumer is unavailable.
+        """
+        try:
+            signal = make_signal(
+                scope=self._current_scope_id(),
+                source=SignalSource.HEURISTIC,
+                reliability=0.3,
+                target=SignalTarget(
+                    kind=TargetKind.RETRIEVER, id='hybrid',
+                ),
+                polarity=+1.0,
+                evidence=['consolidation:strengthened'],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'emit_consolidation_feedback build: {e}')
+            return False
+        return self._emit_and_consume(signal)
+
+    def emit_reflection_feedback(self, *, insights: int) -> bool:
+        """Phase 3.3c-d Site 4 — public hook for
+        ``adaptive_memory_shaping`` reflection feedback.
+
+        Builds a HEURISTIC PlasticitySignal at r=0.3 targeting
+        ``RETRIEVER:hybrid`` with positive polarity. The
+        ``insights`` count is captured as evidence for audit
+        purposes. Same record-only behaviour as Site 3:
+        HEURISTIC override forces band=record_only at any
+        reliability.
+
+        Called from ``adaptive_memory_shaping`` when a reflection
+        cycle produces ``insights > 0``.
+        """
+        try:
+            signal = make_signal(
+                scope=self._current_scope_id(),
+                source=SignalSource.HEURISTIC,
+                reliability=0.3,
+                target=SignalTarget(
+                    kind=TargetKind.RETRIEVER, id='hybrid',
+                ),
+                polarity=+1.0,
+                evidence=['reflection', f'insights:{int(insights)}'],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'emit_reflection_feedback build: {e}')
+            return False
+        return self._emit_and_consume(signal)
+
+    def _emit_and_consume(self, signal: PlasticitySignal) -> bool:
+        """Append the signal to coordinator.signal_log (best-effort
+        observation), then delegate to ``routing_manager.consume_signal``
+        so a backing PlasticityApplication is persisted before any
+        weight mutation.
+
+        Ownership rules (3.3c-c):
+          - Coordinator owns the logs.
+          - RoutingManager consumes signals.
+          - LearningManager emits + delegates.
+
+        Returns True if consume_signal succeeded, False otherwise
+        (consumer not attached, raise during consume, etc). Missing
+        consumer is a WARNING + skip — NEVER fall back to a direct
+        update_strategy_weight call (that would re-introduce the
+        audit gap 3.3c is designed to close).
+        """
+        # Best-effort: append to the scoped signal log.
+        coord = self._coordinator
+        if coord is not None:
+            sig_log = getattr(coord, 'signal_log', None)
+            if sig_log is not None:
+                try:
+                    sig_log.append(signal)
+                    sig_log.flush()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f'LearningManager: signal_log.append swallowed: {e}'
+                    )
+
+        # Required: delegate to the routing consumer.
+        rm = self.routing_manager
+        if rm is None:
+            logger.warning(
+                'LearningManager: no routing_manager attached; '
+                f'skipping {signal.target.kind.value}:{signal.target.id} '
+                'strategy weight update (audit invariant).'
+            )
+            return False
+        if getattr(rm, '_application_log', None) is None:
+            logger.warning(
+                'LearningManager: no PlasticityApplicationLog attached '
+                'on routing_manager; skipping '
+                f'{signal.target.kind.value}:{signal.target.id} '
+                'strategy weight update (audit invariant).'
+            )
+            return False
+        try:
+            rm.consume_signal(signal)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f'LearningManager.consume_signal swallowed: {e}'
+            )
+            return False
 
     async def start_continuous_learning_loop(self, interval_seconds: int = None):
         """
@@ -90,24 +321,24 @@ class LearningManager:
                 'error': 'missing_continuous_learner_or_hippocampus'
             }
         try:
-            # 1. 收集记忆和交互历史
-            memories = hippocampus.memories
+            # the cycle is pure CPU over every memory of the scope (~130 s on a big scope).
+            # Run on the event loop it froze the whole API (healthz, recall, writes) each time, so:
+            # snapshot the list here, do the work in a worker thread; the GIL still lets the loop
+            # run between slices. Conflict detection already happens inside reflect(), so it is
+            # not repeated (it used to run twice per cycle).
+            memories = list(hippocampus.memories)
             interactions = []  # 可以从日志或历史中提取
+            learner = self.continuous_learner
 
-            memory_dicts = [hippocampus._memory_to_dict(m) for m in memories]
+            def _cycle_sync():
+                memory_dicts = [hippocampus._memory_to_dict(m) for m in memories]
+                reflection = asyncio.run(learner.reflect(memory_dicts, interactions))
+                adjustments = learner.adjust(reflection)
+                optimization = learner.optimize(adjustments)
+                return reflection, adjustments, optimization
 
-            # 2. 反思阶段 (Reflect)
-            reflection = await self.continuous_learner.reflect(memory_dicts, interactions)
-
-            # 3. 冲突检测
-            conflicts = self.conflict_detector.detect_conflicts(memory_dicts)
-            reflection['conflicts'] = conflicts
-
-            # 4. 调整阶段 (Adjust)
-            adjustments = self.continuous_learner.adjust(reflection)
-
-            # 5. 优化阶段 (Optimize)
-            optimization = self.continuous_learner.optimize(adjustments)
+            reflection, adjustments, optimization = await asyncio.to_thread(_cycle_sync)
+            conflicts = reflection.get('conflicts', [])
 
             result = {
                 'cycle_complete': True,
@@ -311,15 +542,25 @@ class LearningManager:
                             logger.warning(f"⚠️ conflict_resolution failed: {e}")
 
                 elif rec_type == 'personalization':
-                    # 偏好调整 → 更新路由权重
+                    # 偏好调整 → 路由权重
+                    # Phase 3.3c-c (Site 1): emit a HEURISTIC
+                    # PlasticitySignal targeting RETRIEVER:semantic
+                    # and delegate consumption to RoutingManager.
+                    # The matrix override forces band=record_only
+                    # for HEURISTIC at any reliability — no global
+                    # mutation can result from a personalization
+                    # recommendation, by design. The legacy direct
+                    # update_strategy_weight call has been removed.
                     preferences = rec.get('preferences', {})
                     if preferences and self.routing_manager:
                         try:
-                            # 根据用户偏好调整某些策略的权重
                             likes = preferences.get('likes', [])
                             if likes:
-                                # 如果用户喜欢某些主题，增加语义检索权重
-                                self.routing_manager.update_strategy_weight('semantic', 0.05)
+                                signal = self._build_personalization_signal(
+                                    strategy='semantic', polarity=+1.0,
+                                )
+                                if signal is not None:
+                                    self._emit_and_consume(signal)
                             optimizations_applied.append({
                                 'type': rec_type,
                                 'action': 'routing_weights_adjusted',
@@ -388,10 +629,15 @@ class LearningManager:
                 strategy_stats[strategy]['failure'] += 1
             strategy_stats[strategy]['total_confidence'] += outcome.get('confidence', 0)
 
-        # Update weights based on success rate vs baseline
+        # Phase 3.3c-c (Site 2): emit ENVIRONMENT PlasticitySignals
+        # with reliability scaled by sample count. Below saturation
+        # the signal classifies as record_only (audit-only). At
+        # saturation it's user_scope (ENVIRONMENT cap = 0.5; matrix
+        # bars ENVIRONMENT from global at any reliability).
+        # ``weights_updated`` now counts emitted signals, not direct
+        # mutations — applications.jsonl is the source of truth for
+        # what actually changed.
         weights_updated = 0
-        baseline_success_rate = 0.5  # Neutral baseline
-
         for strategy, stats in strategy_stats.items():
             total = stats['success'] + stats['failure']
             if total < 5:  # Need at least 5 samples
@@ -400,22 +646,23 @@ class LearningManager:
             success_rate = stats['success'] / total
             avg_confidence = stats['total_confidence'] / total
 
-            # Calculate weight adjustment
-            # If success rate > baseline, increase weight; if < baseline, decrease
-            rate_delta = success_rate - baseline_success_rate
-            confidence_factor = avg_confidence  # Higher confidence = more trust in outcome
-
-            # Combined delta: rate improvement weighted by confidence
-            weight_delta = rate_delta * confidence_factor
-
-            # Apply update
-            self.routing_manager.update_strategy_weight(strategy, weight_delta)
-            weights_updated += 1
-
-            logger.debug(
-                f"Strategy '{strategy}': success_rate={success_rate:.2f}, "
-                f"avg_conf={avg_confidence:.2f}, weight_delta={weight_delta:.3f}"
+            signal = self._build_history_signal(
+                strategy=strategy,
+                sample_count=total,
+                success_rate=success_rate,
+                avg_confidence=avg_confidence,
             )
+            if signal is None:
+                # success_rate ≈ 0.5 (zero polarity) — nothing
+                # meaningful to emit.
+                continue
+            if self._emit_and_consume(signal):
+                weights_updated += 1
+                logger.debug(
+                    f"Strategy '{strategy}': success_rate={success_rate:.2f}, "
+                    f"avg_conf={avg_confidence:.2f}, "
+                    f"signal r={signal.reliability:.2f} pol={signal.polarity:+.2f}"
+                )
 
         return weights_updated
 
@@ -473,8 +720,10 @@ class LearningManager:
         memory_ids = conflict.get('memory_ids', [])
         description = conflict.get('description', '')
 
-        # Strategy 1: Temporal conflicts - keep the most recent
-        if conflict_type == 'temporal' and len(memory_ids) >= 2:
+        # Strategy 1: Temporal conflicts - keep the most recent.
+        # Off (2026-10-12): the only temporal "conflicts" were different events in the same hour, and
+        # superseding them would bury real memories. Enable only with a detector that finds contradictions.
+        if conflict_type == 'temporal' and len(memory_ids) >= 2 and self.supersede_temporal_conflicts:
             try:
                 # Get memory timestamps and keep the most recent
                 if self.hippocampus and hasattr(self.hippocampus, 'get_memory'):

@@ -22,6 +22,7 @@ import uuid
 
 from ..base import BrainAgent, AgentMessage, BrainRegion
 from ...brain.emotion_modulator import EmotionModulator
+from ...core.config import get_config  # 🔥 Task 1.5: Centralized config
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +92,11 @@ class AmygdalaAgent(BrainAgent):
         self.total_stress_responses = 0
 
         # 🔥 Auto-persistence setup (使用 BMAMPaths 支持并行测试)
+        # Phase 6.5a: __init__ no longer eagerly reads the state
+        # file. State hydration happens via load_state(resolver),
+        # called by BrainInspiredCoordinator.attach_state().
         from src.utils.paths import BMAMPaths
         self.state_file = BMAMPaths.AMYGDALA_STATE
-        self._load_state_from_file()
 
         logger.info(f"✅ AmygdalaAgent initialized (capacity={capacity})")
 
@@ -174,14 +177,13 @@ class AmygdalaAgent(BrainAgent):
         )
 
         # 存储
-        self.memories.append(memory)
-        self.memory_dict[memory.id] = memory
-
-        # 更新情绪索引
-        for tag in emotion_tags:
-            if tag not in self.emotion_index:
-                self.emotion_index[tag] = []
-            self.emotion_index[tag].append(memory.id)
+        async with self._memory_write_lock:
+            self.memories.append(memory)
+            self.memory_dict[memory.id] = memory
+            for tag in emotion_tags:
+                if tag not in self.emotion_index:
+                    self.emotion_index[tag] = []
+                self.emotion_index[tag].append(memory.id)
 
         # 容量控制
         if len(self.memories) > self.capacity:
@@ -228,18 +230,28 @@ class AmygdalaAgent(BrainAgent):
         else:
             candidates = self.memories
 
-        # 过滤强度
+        # 过滤强度 + 应用 fading affect bias（情绪强度随时间衰减）
+        now = datetime.now()
         for mem in candidates:
-            if mem.emotion_intensity >= min_intensity:
+            # Fading affect bias: 负面情绪衰减快于正面
+            days_old = (now - mem.timestamp).days
+            negative_emotions = {'sad', 'sadness', 'anger', 'fear', 'stress', 'anxiety'}
+            is_negative = any(t.lower() in negative_emotions for t in mem.emotion_tags)
+            # 正面: 半衰期 90 天, 负面: 半衰期 30 天
+            half_life = 30.0 if is_negative else 90.0
+            decay = 0.5 ** (days_old / half_life) if days_old > 0 else 1.0
+            mem._effective_intensity = mem.emotion_intensity * decay
+
+            if mem._effective_intensity >= min_intensity:
                 results.append(mem)
 
         # 更新访问统计
         for mem in results:
             mem.access_count += 1
 
-        # 排序: emotion_intensity > timestamp
+        # 排序: effective_intensity > timestamp
         results.sort(
-            key=lambda m: (m.emotion_intensity, m.timestamp),
+            key=lambda m: (m._effective_intensity, m.timestamp),
             reverse=True
         )
 
@@ -268,15 +280,12 @@ class AmygdalaAgent(BrainAgent):
         # 删除后20%
         forget_count = len(self.memories) // 5
         forgotten = self.memories[-forget_count:]
-        self.memories = self.memories[:-forget_count]
-
-        # 更新memory_dict
-        for mem in forgotten:
-            if mem.id in self.memory_dict:
-                del self.memory_dict[mem.id]
-
-        # 重建情绪索引
-        self._rebuild_index()
+        async with self._memory_write_lock:
+            self.memories = self.memories[:-forget_count]
+            for mem in forgotten:
+                if mem.id in self.memory_dict:
+                    del self.memory_dict[mem.id]
+            self._rebuild_index()
 
         self.total_forgotten += forget_count
 
@@ -350,8 +359,9 @@ class AmygdalaAgent(BrainAgent):
                 self.emotion_modulation_history = self.emotion_modulation_history[-100:]
 
             # 如果情绪强度很高,触发海马体的优先巩固
+            _ecfg = get_config().emotion
             consolidation_triggered = False
-            if emotion_intensity >= 0.7 and self.temporal_lobe:
+            if emotion_intensity >= _ecfg.high_intensity_threshold and self.temporal_lobe:
                 # 通知海马体这是高情绪记忆,应该优先巩固
                 consolidation_triggered = True
 
@@ -408,13 +418,14 @@ class AmygdalaAgent(BrainAgent):
 
         try:
             # 更新压力水平 (逐渐累积,不是直接替换)
+            _ecfg = get_config().emotion
             old_stress = self.current_stress_level
             self.current_stress_level = min(1.0, self.current_stress_level + stress_level * 0.5)
 
             effects = []
 
             # 高压下的生理效应
-            if self.current_stress_level >= 0.7:
+            if self.current_stress_level >= _ecfg.high_intensity_threshold:
                 effects.append("Enhanced memory consolidation activated")
 
                 # 通知海马体和颞叶提高巩固优先级
@@ -424,7 +435,7 @@ class AmygdalaAgent(BrainAgent):
                 if self.temporal_lobe:
                     effects.append("Temporal lobe retention enhanced")
 
-            elif self.current_stress_level >= 0.4:
+            elif self.current_stress_level >= _ecfg.moderate_arousal_threshold:
                 effects.append("Moderate arousal - attention focused")
 
             # 使用LLM生成应激响应建议
@@ -549,7 +560,84 @@ class AmygdalaAgent(BrainAgent):
         logger.info(f"✅ Exported AmygdalaAgent state: {len(memories_data)} emotional memories")
         return state
 
-    def load_state(self, state: Dict[str, Any]) -> bool:
+    # ----- Phase 6.5a: scope-aware load/save adapters ------------------ #
+
+    STATE_FILENAME = 'amygdala_state.json'
+
+    def load_state(self, source) -> bool:
+        """Polymorphic load.
+
+        Phase 6.5a: dispatches by argument type:
+          - ``ScopePathResolver`` → read JSON via the resolver's
+            scope-first path, falling back to legacy paths for the
+            default scope only.
+          - ``dict`` → legacy API used by MemoryArchiveManager
+            (replays an `export_state()` payload).
+        """
+        from src.coordination.scope_paths import ScopePathResolver
+        if isinstance(source, ScopePathResolver):
+            return self._load_state_from_resolver(source)
+        if isinstance(source, dict):
+            return self._load_state_from_dict(source)
+        raise TypeError(
+            f'load_state expected dict or ScopePathResolver, '
+            f'got {type(source).__name__}'
+        )
+
+    def _load_state_from_resolver(self, resolver) -> bool:
+        candidates = [
+            resolver.path_for('state', self.STATE_FILENAME),
+            *resolver.legacy_paths('state', self.STATE_FILENAME),
+        ]
+        for p in candidates:
+            if not p.exists():
+                continue
+            try:
+                with open(p, 'r') as f:
+                    state = json.load(f)
+                if self._load_state_from_dict(state):
+                    logger.info(f"✅ Amygdala loaded state from {p}")
+                    return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"failed to load amygdala state from {p}: {e}")
+        return False
+
+    def save_state(self, resolver) -> bool:
+        """Phase 6.5a: write state to
+        ``data/<scope>/state/amygdala_state.json``.
+        """
+        from src.coordination.scope_paths import ScopePathResolver
+        if not isinstance(resolver, ScopePathResolver):
+            raise TypeError(
+                f'save_state expected ScopePathResolver, got '
+                f'{type(resolver).__name__}'
+            )
+        path = resolver.path_for('state', self.STATE_FILENAME)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, 'w') as f:
+                json.dump(self.export_state(), f, indent=2)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"failed to save amygdala state to {path}: {e}")
+            return False
+
+    def clear_caches(self) -> None:
+        """Phase 6.3 / 6.5a: reset all in-memory state.
+
+        Called on every ``attach_state()`` so cross-scope leakage
+        cannot survive a scope switch. Cheap and synchronous.
+        """
+        self.memories.clear()
+        self.memory_dict.clear()
+        self.emotion_index.clear()
+        self.emotion_modulation_history.clear()
+        self.total_stored = 0
+        self.total_forgotten = 0
+        self.total_modulations = 0
+        self.total_stress_responses = 0
+
+    def _load_state_from_dict(self, state: Dict[str, Any]) -> bool:
         """
         Load amygdala state from exported data.
 
@@ -565,7 +653,7 @@ class AmygdalaAgent(BrainAgent):
                 logger.error(f"❌ Invalid brain region: {state.get('brain_region')}")
                 return False
 
-            # Clear current state
+            # Clear current state (load_state runs at init, no concurrent access)
             self.memories.clear()
             self.memory_dict.clear()
             self.emotion_index.clear()

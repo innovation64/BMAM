@@ -1,0 +1,22 @@
+[Unit]
+Description=BMAM private alpha API and UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bmam
+EnvironmentFile=/opt/bmam/.env
+ExecStart=/opt/bmam/.venv/bin/python /opt/bmam/run_api.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+# Private-alpha hardening. Keep broad filesystem access to /opt/bmam
+# because BMAM writes per-scope data, logs, and backups under the repo.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

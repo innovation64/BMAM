@@ -15,6 +15,7 @@ across all brain region agents.
 7. 前扣带回 (Anterior Cingulate) - 冲突检测与自适应控制
 """
 
+import asyncio
 import json
 import time
 from typing import Dict, List, Optional, Any
@@ -129,6 +130,58 @@ class BrainRegionMetricsCollector:
         self.total_queries = 0
         self.current_query_activations: List[str] = []
         self._lock = threading.Lock()
+        self._async_lock = None  # Lazy init for async lock
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        """Lazy initialization of async lock (must be called in async context)"""
+        if self._async_lock is None:
+            self._async_lock = asyncio.Lock()
+        return self._async_lock
+
+    def _record_activation_unsafe(
+        self,
+        region: str,
+        operation: str,
+        input_source: str = "user_query",
+        output_type: str = "default",
+        processing_time_ms: float = 0.0,
+        metadata: Optional[Dict[str, Any]] = None
+    ):
+        """Core activation recording logic (must be called while holding lock)"""
+        if region not in self.BRAIN_REGIONS:
+            # 动态添加新脑区
+            if region not in self.stats:
+                self.stats[region] = BrainRegionStats()
+
+        # 记录激活
+        activation = BrainRegionActivation(
+            region=region,
+            timestamp=time.time(),
+            operation=operation,
+            input_source=input_source,
+            output_type=output_type,
+            metadata=metadata or {}
+        )
+        self.activation_timeline.append(activation)
+
+        # 更新统计
+        stats = self.stats[region]
+        stats.total_activations += 1
+        stats.activations_by_operation[operation] += 1
+        stats.activations_by_source[input_source] += 1
+        stats.activations_by_output[output_type] += 1
+        stats.last_activation_timestamp = activation.timestamp
+
+        # 更新处理时间
+        if processing_time_ms > 0:
+            stats.total_processing_time_ms += processing_time_ms
+            stats.avg_processing_time_ms = (
+                stats.total_processing_time_ms / stats.total_activations
+            )
+
+        # 追踪当前查询的激活
+        if region not in self.current_query_activations:
+            self.current_query_activations.append(region)
 
     def record_activation(
         self,
@@ -140,7 +193,7 @@ class BrainRegionMetricsCollector:
         metadata: Optional[Dict[str, Any]] = None
     ):
         """
-        记录脑区激活
+        记录脑区激活 (sync, thread-safe)
 
         Args:
             region: 脑区名称
@@ -151,92 +204,106 @@ class BrainRegionMetricsCollector:
             metadata: 额外元数据
         """
         with self._lock:
-            if region not in self.BRAIN_REGIONS:
-                # 动态添加新脑区
-                if region not in self.stats:
-                    self.stats[region] = BrainRegionStats()
-
-            # 记录激活
-            activation = BrainRegionActivation(
-                region=region,
-                timestamp=time.time(),
-                operation=operation,
-                input_source=input_source,
-                output_type=output_type,
-                metadata=metadata or {}
+            self._record_activation_unsafe(
+                region, operation, input_source, output_type,
+                processing_time_ms, metadata
             )
-            self.activation_timeline.append(activation)
 
-            # 更新统计
-            stats = self.stats[region]
-            stats.total_activations += 1
-            stats.activations_by_operation[operation] += 1
-            stats.activations_by_source[input_source] += 1
-            stats.activations_by_output[output_type] += 1
-            stats.last_activation_timestamp = activation.timestamp
+    async def async_record_activation(
+        self,
+        region: str,
+        operation: str,
+        input_source: str = "user_query",
+        output_type: str = "default",
+        processing_time_ms: float = 0.0,
+        metadata: Optional[Dict[str, Any]] = None
+    ):
+        """
+        记录脑区激活 (async, for use in async contexts)
 
-            # 更新处理时间
-            if processing_time_ms > 0:
-                stats.total_processing_time_ms += processing_time_ms
-                stats.avg_processing_time_ms = (
-                    stats.total_processing_time_ms / stats.total_activations
-                )
+        Args:
+            region: 脑区名称
+            operation: 操作类型 (e.g., "retrieve", "store", "reason")
+            input_source: 输入来源 (e.g., "user_query", "consolidation", "collaboration")
+            output_type: 输出类型 (e.g., "memories", "inference", "tags")
+            processing_time_ms: 处理时间（毫秒）
+            metadata: 额外元数据
+        """
+        async with self._get_async_lock():
+            self._record_activation_unsafe(
+                region, operation, input_source, output_type,
+                processing_time_ms, metadata
+            )
 
-            # 追踪当前查询的激活
-            if region not in self.current_query_activations:
-                self.current_query_activations.append(region)
+    def _start_new_query_unsafe(self):
+        """Core start new query logic (must be called while holding lock)"""
+        # 分析上一个查询的协作模式
+        if len(self.current_query_activations) > 1:
+            # 多个脑区协作
+            pattern = '+'.join(sorted(self.current_query_activations))
+            self.collaboration_patterns[pattern] += 1
+
+            for region in self.current_query_activations:
+                self.stats[region].collaboration_count += 1
+        elif len(self.current_query_activations) == 1:
+            # 单个脑区独立工作
+            region = self.current_query_activations[0]
+            self.stats[region].solo_count += 1
+
+        # 重置当前查询
+        self.current_query_activations = []
+        self.total_queries += 1
 
     def start_new_query(self):
-        """开始新查询"""
+        """开始新查询 (sync)"""
         with self._lock:
-            # 分析上一个查询的协作模式
-            if len(self.current_query_activations) > 1:
-                # 多个脑区协作
-                pattern = '+'.join(sorted(self.current_query_activations))
-                self.collaboration_patterns[pattern] += 1
+            self._start_new_query_unsafe()
 
-                for region in self.current_query_activations:
-                    self.stats[region].collaboration_count += 1
-            elif len(self.current_query_activations) == 1:
-                # 单个脑区独立工作
-                region = self.current_query_activations[0]
-                self.stats[region].solo_count += 1
+    async def async_start_new_query(self):
+        """开始新查询 (async)"""
+        async with self._get_async_lock():
+            self._start_new_query_unsafe()
 
-            # 重置当前查询
-            self.current_query_activations = []
-            self.total_queries += 1
+    def _get_snapshot_unsafe(self) -> MetricsSnapshot:
+        """Core snapshot logic (must be called while holding lock)"""
+        # 计算来源占比
+        total_activations = sum(
+            stats.total_activations for stats in self.stats.values()
+        )
+
+        source_ratio = defaultdict(float)
+        for stats in self.stats.values():
+            for source, count in stats.activations_by_source.items():
+                source_ratio[source] += count
+
+        if total_activations > 0:
+            source_ratio = {
+                source: count / total_activations
+                for source, count in source_ratio.items()
+            }
+
+        return MetricsSnapshot(
+            timestamp=datetime.now().isoformat(),
+            session_id=self.session_id,
+            total_queries=self.total_queries,
+            brain_regions=dict(self.stats),
+            collaboration_patterns=dict(self.collaboration_patterns),
+            source_ratio=dict(source_ratio),
+            activation_timeline=self.activation_timeline.copy()
+        )
 
     def get_snapshot(self) -> MetricsSnapshot:
-        """获取当前指标快照"""
+        """获取当前指标快照 (sync)"""
         with self._lock:
-            # 计算来源占比
-            total_activations = sum(
-                stats.total_activations for stats in self.stats.values()
-            )
+            return self._get_snapshot_unsafe()
 
-            source_ratio = defaultdict(float)
-            for stats in self.stats.values():
-                for source, count in stats.activations_by_source.items():
-                    source_ratio[source] += count
-
-            if total_activations > 0:
-                source_ratio = {
-                    source: count / total_activations
-                    for source, count in source_ratio.items()
-                }
-
-            return MetricsSnapshot(
-                timestamp=datetime.now().isoformat(),
-                session_id=self.session_id,
-                total_queries=self.total_queries,
-                brain_regions=dict(self.stats),
-                collaboration_patterns=dict(self.collaboration_patterns),
-                source_ratio=dict(source_ratio),
-                activation_timeline=self.activation_timeline.copy()
-            )
+    async def async_get_snapshot(self) -> MetricsSnapshot:
+        """获取当前指标快照 (async)"""
+        async with self._get_async_lock():
+            return self._get_snapshot_unsafe()
 
     def export_to_json(self, filepath: str):
-        """导出为JSON文件"""
+        """导出为JSON文件 (sync)"""
         snapshot = self.get_snapshot()
 
         Path(filepath).parent.mkdir(parents=True, exist_ok=True)
@@ -244,10 +311,27 @@ class BrainRegionMetricsCollector:
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(snapshot.to_dict(), f, indent=2, ensure_ascii=False)
 
-    def get_summary_report(self) -> str:
-        """生成文本摘要报告"""
-        snapshot = self.get_snapshot()
+    async def async_export_to_json(self, filepath: str):
+        """导出为JSON文件 (async)"""
+        snapshot = await self.async_get_snapshot()
 
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+
+        with open(filepath, 'w', encoding='utf-8') as f:
+            json.dump(snapshot.to_dict(), f, indent=2, ensure_ascii=False)
+
+    def get_summary_report(self) -> str:
+        """生成文本摘要报告 (sync)"""
+        snapshot = self.get_snapshot()
+        return self._build_summary_report(snapshot)
+
+    async def async_get_summary_report(self) -> str:
+        """生成文本摘要报告 (async)"""
+        snapshot = await self.async_get_snapshot()
+        return self._build_summary_report(snapshot)
+
+    def _build_summary_report(self, snapshot: MetricsSnapshot) -> str:
+        """Build summary report string from a snapshot."""
         lines = [
             "=" * 80,
             "多脑区激活指标报告 | Brain Region Activation Metrics",
@@ -319,15 +403,24 @@ class BrainRegionMetricsCollector:
         return '\n'.join(lines)
 
     def reset(self):
-        """重置所有指标"""
+        """重置所有指标 (sync)"""
         with self._lock:
-            self.stats = {
-                region: BrainRegionStats() for region in self.BRAIN_REGIONS
-            }
-            self.activation_timeline = []
-            self.collaboration_patterns = defaultdict(int)
-            self.total_queries = 0
-            self.current_query_activations = []
+            self._reset_unsafe()
+
+    async def async_reset(self):
+        """重置所有指标 (async)"""
+        async with self._get_async_lock():
+            self._reset_unsafe()
+
+    def _reset_unsafe(self):
+        """Core reset logic (must be called while holding lock)"""
+        self.stats = {
+            region: BrainRegionStats() for region in self.BRAIN_REGIONS
+        }
+        self.activation_timeline = []
+        self.collaboration_patterns = defaultdict(int)
+        self.total_queries = 0
+        self.current_query_activations = []
 
 
 # 全局单例

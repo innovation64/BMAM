@@ -5,7 +5,7 @@ Tests for Lazy Initialization
 
 import pytest
 import threading
-from BMAM.src.core.lazy import Lazy, lazy, lazy_property
+from src.core.lazy import Lazy, lazy, lazy_property
 
 
 class ExpensiveResource:

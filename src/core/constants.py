@@ -9,6 +9,8 @@ and don't need runtime configuration (unlike config.py).
 与 config.py 不同，这些值不需要运行时配置。
 """
 
+import os
+
 # ============================================================
 # Text Processing Constants / 文本处理常量
 # ============================================================
@@ -109,9 +111,12 @@ DEFAULT_BLINK_INTERVAL = 3.0  # seconds
 
 # Default models (can be overridden by environment variables)
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
-DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
-DEFAULT_EMBEDDING_DIMENSION = 1536
+# Embedding model/dimension follow the deployment env so a local embedder
+# (e.g. Qwen3-VL-Embedding behind an OpenAI-compatible gateway) can replace OpenAI.
+DEFAULT_EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+DEFAULT_EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "1536"))
 DEFAULT_EMBEDDING_MAX_LENGTH = 8191
+DEFAULT_TOKENIZER_MODEL = "gpt-4"
 
 # SpaCy model for NLP
 DEFAULT_SPACY_MODEL = "en_core_web_sm"

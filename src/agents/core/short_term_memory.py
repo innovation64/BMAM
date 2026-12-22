@@ -5,8 +5,10 @@ Short-term Memory Agent
 
 from collections import deque
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
+from pathlib import Path
 import hashlib
+import shutil
 import sqlite3
 import json
 import os
@@ -34,9 +36,18 @@ class ShortTermMemoryAgent(BrainAgent):
         )
 
         # ✅ P1-1: 持久化配置 - 使用 BMAMPaths 统一路径管理
+        # Phase 1.2.D1: lazy. __init__ stores the path only; the
+        # SQLite connection + schema + query_cache load happen on
+        # first DB op via _ensure_loaded().
         from ...utils.paths import BMAMPaths
+        import threading as _threading
         self.persist_path = persist_path or str(BMAMPaths.WORKING_MEMORY_DB)
-        self._init_persistence()
+        self._legacy_db_paths: List[Path] = []
+        self._persistence_loaded = False
+        self._persistence_load_lock = _threading.Lock()
+        self.db_conn = None
+        # Ensure parent dir exists (cheap, idempotent, no DB I/O).
+        Path(self.persist_path).parent.mkdir(parents=True, exist_ok=True)
 
         # Working memory buffer (扩大容量以提高AI系统性能)
         # 注: Miller's 7±2规则适用于人脑，AI系统可以更大
@@ -48,12 +59,11 @@ class ShortTermMemoryAgent(BrainAgent):
         self.phonological_loop = deque(maxlen=15)  # ✅ 5→15 扩大
         self.visuospatial_sketchpad = deque(maxlen=10)  # ✅ 4→10 扩大
 
-        # Fast query cache (for working memory hit optimization)
+        # Fast query cache (for working memory hit optimization).
+        # Phase 1.2.D1: populated lazily by _ensure_loaded() on
+        # first DB op.
         self.query_cache = {}  # {query_hash: result}
         self.recent_queries = deque(maxlen=50)  # ✅ 10→50 扩大查询缓存
-
-        # ✅ P1-1: 从持久化存储加载query_cache
-        self._load_query_cache()
 
         # Activation decay tracking
         self.activation_decay_rate = 0.1  # 10% per second
@@ -430,32 +440,153 @@ class ShortTermMemoryAgent(BrainAgent):
     # ========================================
 
     def _init_persistence(self):
-        """初始化SQLite持久化存储"""
-        # 确保data目录存在
+        """Legacy entry point — Phase 1.2.D1 made it idempotent
+        by routing through ``_ensure_loaded()``. External callers
+        that still call this directly continue to work; the
+        SQLite connection + schema + query_cache load all happen
+        through the lazy path now.
+        """
+        self._ensure_loaded()
+
+    def _bootstrap_legacy_db_if_needed(self) -> None:
+        """Phase 6.5e.5: one-time copy of a legacy
+        working_memory.db (+ -wal/-shm sidecars) to the new path
+        if the new path is missing and at least one
+        ``self._legacy_db_paths`` entry exists.
+
+        Best-effort: any failure logs a warning but does not
+        block schema creation. Idempotent: skips if the new path
+        already exists, so legacy data never clobbers newer
+        scoped data.
+        """
+        if not self._legacy_db_paths:
+            return
+        new_path = Path(self.persist_path)
+        if new_path.exists():
+            return
+        for legacy_path in self._legacy_db_paths:
+            legacy_path = Path(legacy_path)
+            if not legacy_path.exists():
+                continue
+            try:
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(legacy_path, new_path)
+                for suffix in ('-wal', '-shm'):
+                    side = legacy_path.parent / (legacy_path.name + suffix)
+                    if side.exists():
+                        shutil.copy2(
+                            side,
+                            new_path.parent / (new_path.name + suffix),
+                        )
+                print(
+                    f"✅ ShortTermMemory bootstrapped legacy DB "
+                    f"{legacy_path} → {new_path}"
+                )
+                return
+            except Exception as e:
+                print(
+                    f"⚠️  ShortTermMemory legacy bootstrap from "
+                    f"{legacy_path} failed: {e}"
+                )
+
+    def _ensure_loaded(self) -> None:
+        """Phase 1.2.D1: lazy SQLite open + schema + query_cache
+        load. Idempotent; thread-safe via ``_persistence_load_lock``.
+
+        Phase 6.5e.5: bootstrap from legacy paths BEFORE opening
+        the connection, so the connection opens against the
+        migrated file.
+        """
+        if self._persistence_loaded:
+            return
+        with self._persistence_load_lock:
+            if self._persistence_loaded:
+                return
+            try:
+                Path(self.persist_path).parent.mkdir(parents=True, exist_ok=True)
+                self._bootstrap_legacy_db_if_needed()
+                self.db_conn = sqlite3.connect(
+                    self.persist_path, check_same_thread=False,
+                )
+                cursor = self.db_conn.cursor()
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS query_cache (
+                        query_hash TEXT PRIMARY KEY,
+                        query TEXT NOT NULL,
+                        result TEXT NOT NULL,
+                        confidence REAL,
+                        match_type TEXT,
+                        created_at TEXT,
+                        last_accessed TEXT,
+                        access_count INTEGER DEFAULT 1
+                    )
+                ''')
+                self.db_conn.commit()
+                self._persistence_loaded = True
+                # Populate query_cache from disk now that schema
+                # exists. Errors here are non-fatal — they leave
+                # the cache empty but the connection usable.
+                self._load_query_cache()
+            except Exception as e:
+                print(f"⚠️  ShortTermMemory _ensure_loaded failed: {e}")
+                # Leave persistence_loaded False so a retry can
+                # try again, but don't leak a half-open conn.
+                if self.db_conn is not None:
+                    try:
+                        self.db_conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.db_conn = None
+
+    def close(self) -> None:
+        """Phase 1.2.D1: release the SQLite connection and clear
+        the DB-derived ``query_cache``. Volatile working_memory
+        / rehearsal_buffer / phonological_loop are NOT touched —
+        those are runtime state, not DB-derived.
+
+        Idempotent. Safe before any DB op was ever issued.
+        """
+        with self._persistence_load_lock:
+            if self.db_conn is not None:
+                try:
+                    self.db_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.db_conn = None
+            self._persistence_loaded = False
+            # query_cache is DB-derived — safe to drop.
+            self.query_cache.clear()
+
+    def dispose(self) -> None:
+        """Alias for ``close()`` (mirrors DatabaseManager / FAISS /
+        TemporalLobe from 1.2.A / 1.2.B / 1.2.C)."""
+        self.close()
+
+    def rebind(self, persist_path, *, legacy_paths=None) -> None:
+        """Phase 1.2.D1: retarget the SQLite store at a new path.
+
+        Closes the current connection, updates ``persist_path``
+        and ``_legacy_db_paths``, ensures the new parent dir
+        exists, and resets to lazy state. Next DB op opens a
+        fresh connection at the new path.
+
+        ``legacy_paths`` is plumbed for Phase 6.5e.5 (one-time
+        bootstrap copy from a pre-Phase-6 working_memory.db).
+        1.2.D1 only stores the value; 6.5e.5 will consume it.
+        """
+        self.close()
+        self.persist_path = str(persist_path)
+        self._legacy_db_paths = [Path(p) for p in (legacy_paths or [])]
         Path(self.persist_path).parent.mkdir(parents=True, exist_ok=True)
 
-        # 创建数据库连接
-        self.db_conn = sqlite3.connect(self.persist_path, check_same_thread=False)
-        cursor = self.db_conn.cursor()
-
-        # 创建query_cache表
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS query_cache (
-                query_hash TEXT PRIMARY KEY,
-                query TEXT NOT NULL,
-                result TEXT NOT NULL,
-                confidence REAL,
-                match_type TEXT,
-                created_at TEXT,
-                last_accessed TEXT,
-                access_count INTEGER DEFAULT 1
-            )
-        ''')
-
-        self.db_conn.commit()
-
     def _load_query_cache(self):
-        """从SQLite加载query_cache到内存"""
+        """从SQLite加载query_cache到内存. Phase 1.2.D1: only
+        called from ``_ensure_loaded`` (which has the connection
+        ready) or by external callers that maintain their own
+        connection lifecycle.
+        """
+        if self.db_conn is None:
+            return
         try:
             cursor = self.db_conn.cursor()
             cursor.execute('SELECT query_hash, result, confidence, match_type FROM query_cache')
@@ -472,7 +603,11 @@ class ShortTermMemoryAgent(BrainAgent):
             print(f"⚠️  Failed to load query cache: {e}")
 
     def _save_to_cache(self, query_hash: str, query: str, result: Dict, confidence: float, match_type: str):
-        """保存查询结果到持久化缓存"""
+        """保存查询结果到持久化缓存. Phase 1.2.D1: ensures the
+        DB connection is open before writing."""
+        self._ensure_loaded()
+        if self.db_conn is None:
+            return
         try:
             cursor = self.db_conn.cursor()
             now = datetime.now().isoformat()
@@ -491,7 +626,10 @@ class ShortTermMemoryAgent(BrainAgent):
             print(f"⚠️  Failed to save to cache: {e}")
 
     def clear_persistent_cache(self):
-        """清空持久化缓存"""
+        """清空持久化缓存. Phase 1.2.D1: ensures connection."""
+        self._ensure_loaded()
+        if self.db_conn is None:
+            return
         try:
             cursor = self.db_conn.cursor()
             cursor.execute('DELETE FROM query_cache')
@@ -502,7 +640,10 @@ class ShortTermMemoryAgent(BrainAgent):
             print(f"⚠️  Failed to clear cache: {e}")
 
     def get_cache_stats(self) -> Dict:
-        """获取缓存统计信息"""
+        """获取缓存统计信息. Phase 1.2.D1: ensures connection."""
+        self._ensure_loaded()
+        if self.db_conn is None:
+            return {'total_entries': 0, 'total_accesses': 0, 'memory_entries': 0}
         try:
             cursor = self.db_conn.cursor()
             cursor.execute('SELECT COUNT(*), SUM(access_count) FROM query_cache')

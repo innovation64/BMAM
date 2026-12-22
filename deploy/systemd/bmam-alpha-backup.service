@@ -1,0 +1,7 @@
+[Unit]
+Description=BMAM private alpha per-scope backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bmam
+ExecStart=/opt/bmam/.venv/bin/python /opt/bmam/scripts/bmam2/backup_all_scopes.py --data-root /opt/bmam/data --output-root /opt/bmam/backups --apply

@@ -6,7 +6,7 @@ Tests for Configuration Management
 import pytest
 import os
 from pathlib import Path
-from BMAM.src.core.config import (
+from src.core.config import (
     BMAMConfig,
     MemorySystemConfig,
     AgentConfig,
@@ -14,7 +14,7 @@ from BMAM.src.core.config import (
     get_config,
     reset_config
 )
-from BMAM.src.utils.paths import BMAMPaths
+from src.utils.paths import BMAMPaths
 
 
 class TestMemorySystemConfig:
@@ -293,7 +293,7 @@ class TestConfigurationUsage:
 
     def test_config_in_dependency_injection(self):
         """Test using config with dependency injection"""
-        from BMAM.src.core.container import Container
+        from src.core.container import Container
 
         config = BMAMConfig.for_testing()
         container = Container()

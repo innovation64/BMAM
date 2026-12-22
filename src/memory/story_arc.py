@@ -146,13 +146,24 @@ class StoryArcManager:
         'real_estate': ['house', 'realtor', 'rachel', 'property', 'mortgage', 'apartment', 'rent', 'lease']
     }
 
-    def __init__(self, data_dir: Optional[Path] = None):
-        """初始化故事线管理器"""
+    def __init__(self, data_dir: Optional[Path] = None, *, legacy_paths=None):
+        """初始化故事线管理器.
+
+        Phase 6.5a: ``state_file`` is now derived from ``data_dir``
+        so the manager honours the resolver-driven scope-first
+        layout (``data/<scope>/state/story_arc_state.json``).
+        Legacy default-scope callers that pass ``data_dir=None``
+        keep landing on ``BMAMPaths.STORY_ARC_STATE`` since
+        ``BMAMPaths.STATE_DIR / 'story_arc_state.json'`` is
+        identical.
+        ``legacy_paths`` is consulted on load fallback.
+        """
         # 🔥 使用 BMAMPaths 统一路径管理，不再硬编码
         from ..utils.paths import BMAMPaths
 
-        self.data_dir = data_dir if data_dir else BMAMPaths.STATE_DIR
-        self.state_file = BMAMPaths.STORY_ARC_STATE
+        self.data_dir = Path(data_dir) if data_dir else BMAMPaths.STATE_DIR
+        self.state_file = self.data_dir / 'story_arc_state.json'
+        self._legacy_paths = [Path(p) for p in (legacy_paths or [])]
 
         # 核心索引结构
         self.timeline: Dict[date, List[TimelineEvent]] = defaultdict(list)
@@ -169,18 +180,22 @@ class StoryArcManager:
 
     def _load_state(self):
         """加载持久化状态"""
-        if self.state_file.exists():
+        candidates = [self.state_file, *self._legacy_paths]
+        for path in candidates:
+            if not path.exists():
+                continue
             try:
-                with open(self.state_file) as f:
+                with open(path) as f:
                     data = json.load(f)
 
                 for event_data in data.get('events', []):
                     event = TimelineEvent.from_dict(event_data)
                     self._index_event(event)
 
-                logger.debug(f"Loaded {len(self.events_by_id)} events from {self.state_file}")
+                logger.debug(f"Loaded {len(self.events_by_id)} events from {path}")
+                return
             except Exception as e:
-                logger.warning(f"Failed to load story arc state: {e}")
+                logger.warning(f"Failed to load story arc state from {path}: {e}")
 
     def _save_state(self):
         """保存持久化状态"""

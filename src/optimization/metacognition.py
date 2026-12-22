@@ -18,6 +18,10 @@ import re
 logger = logging.getLogger(__name__)
 
 
+
+# keep only recent learning history; these lists grew every 30 min per scope forever.
+HISTORY_CAP = 50
+
 class UserPreferenceExtractor:
     """
     用户偏好抽取器 (Enhanced for PersonaMem)
@@ -526,44 +530,19 @@ class ConflictDetector:
 
         # 记录检测到的冲突
         self.detected_conflicts.extend(conflicts)
+        del self.detected_conflicts[:-HISTORY_CAP]  # was unbounded
 
         return conflicts
 
     def _detect_temporal_conflicts(self, memories: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """检测时间冲突"""
-        conflicts = []
+        """检测时间冲突
 
-        # 按时间分组
-        time_groups = defaultdict(list)
-        for mem in memories:
-            timestamp = mem.get('timestamp')
-            if timestamp:
-                if isinstance(timestamp, str):
-                    try:
-                        timestamp = datetime.fromisoformat(timestamp)
-                    except (ValueError, TypeError) as e:
-                        logger.debug(f"Failed to parse timestamp for temporal conflict detection: {e}")
-                        continue
-
-                # 按小时分组
-                time_key = timestamp.strftime('%Y-%m-%d %H')
-                time_groups[time_key].append(mem)
-
-        # 检查同一时间段内的不同事件
-        for time_key, mems in time_groups.items():
-            if len(mems) > 1:
-                # 简化检测: 如果内容完全不同，可能是冲突
-                unique_contents = set(mem.get('content', '') for mem in mems)
-                if len(unique_contents) > 1:
-                    conflicts.append({
-                        'type': 'temporal',
-                        'time': time_key,
-                        'conflicting_memories': [m.get('id') for m in mems],
-                        'severity': 'low',  # 可能只是同时发生的多个事件
-                        'description': f"Multiple events at {time_key}"
-                    })
-
-        return conflicts
+        2026-10-12: 这里曾把"同一小时内内容不同的记忆"报为冲突。同一小时里发生几件不同的事是常态，
+        不是矛盾：运行中每 30 分钟就报一次（一次对话、一次读书都会触发），而 learning_manager 的
+        时间冲突策略会把其中较早的记忆标成 superseded_by 最新那条——只是 get_memory 缺失才没真的执行。
+        仅凭时间戳无法判断两条记忆是否互相矛盾，所以不再报时间冲突；矛盾留给关系 / 偏好检测。
+        """
+        return []
 
     def _detect_relation_conflicts(self, memories: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """检测关系冲突 (KG)"""
@@ -687,6 +666,7 @@ class ContinuousLearner:
         reflection['learning_trends'] = self._analyze_learning_trends()
 
         self.learning_history.append(reflection)
+        del self.learning_history[:-HISTORY_CAP]  # was unbounded
 
         return reflection
 
@@ -738,6 +718,7 @@ class ContinuousLearner:
             })
 
         self.adjustments_made.append(adjustments)
+        del self.adjustments_made[:-HISTORY_CAP]  # was unbounded
 
         return adjustments
 

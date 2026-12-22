@@ -10,6 +10,7 @@ Hippocampus Agent - 海马体智能体
 """
 
 import logging
+import re as _re
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -29,6 +30,22 @@ import asyncio
 
 # 全局日期解析器实例
 _date_parser: Optional[FlexibleDateParser] = None
+
+
+
+def _bare_today_to_now(event_time: Optional[datetime], storage_time: datetime) -> Optional[datetime]:
+    """A bare date (00:00:00) that is the day of writing becomes the time of writing.
+
+    2026-10-06 did this for the context date in store_memory only; the running service writes through
+    store_memory_with_event_segmentation, and her reading notes carry "2026-10-12" in the text, which
+    the extractor returns as an 'absolute' 00:00. So every memory of a day still fell on one instant
+    (an audit found whole days of memories at T00:00). A day that is not today,
+    or a time of day that was actually given, is left alone; a replayed conversation keeps its date.
+    """
+    if event_time is None or event_time.time() != datetime.min.time():
+        return event_time
+    now = datetime.now(event_time.tzinfo) if event_time.tzinfo else storage_time
+    return now if event_time.date() == now.date() else event_time
 
 
 def get_date_parser() -> FlexibleDateParser:
@@ -159,6 +176,16 @@ class StorageMixin:
             }
         """
 
+        # 🔥 2026-03-30: 先用原始 content 提取事件时间（需要 [Context:] 标记），
+        # 再剥离标记后存干净的文本，避免 embedding 被元数据污染
+        storage_time = datetime.now()
+        event_time, extraction_method = extract_event_time_from_content(
+            content=content,
+            metadata=metadata,
+            fallback_time=storage_time
+        )
+        content = _re.sub(r'\[Context:[^\]]*\]\s*', '', content).strip()
+
         # 🎯 P3优化: 自动提取实体和关系 (带降级机制)
         extracted_entities: List[str] = []
         extracted_relations: List[Dict[str, Any]] = []
@@ -238,13 +265,7 @@ class StorageMixin:
         # 合并手动传入的entities和自动提取的entities
         final_entities = list(set((entities or []) + extracted_entities))
 
-        # 🔥 2025-12-05: 提取事件发生时间 (解决 temporal 准确率问题)
-        storage_time = datetime.now()
-        event_time, extraction_method = extract_event_time_from_content(
-            content=content,
-            metadata=metadata,
-            fallback_time=storage_time
-        )
+        # event_time 和 extraction_method 已在方法开头从原始 content 提取
 
         # 更新 metadata 记录事件时间
         # 🔥 2025-12-14 FIX v2: 分层处理不同提取方法 (与 store_memory_with_event_segmentation 保持一致)
@@ -260,6 +281,7 @@ class StorageMixin:
         HIGH_CONFIDENCE_METHODS = ('relative', 'absolute', 'explicit', 'metadata')
         LOW_CONFIDENCE_METHODS = ('context',)
 
+        event_time = _bare_today_to_now(event_time, storage_time)
         if event_time and extraction_method in HIGH_CONFIDENCE_METHODS:
             # 高置信度: 明确提取的时间
             final_metadata['event_time'] = event_time.isoformat()
@@ -268,6 +290,7 @@ class StorageMixin:
             logger.debug(f"Extracted event_time: {event_time} ({extraction_method})")
         elif event_time and extraction_method in LOW_CONFIDENCE_METHODS:
             # 低置信度: 用对话日期作为近似
+            # 2026-10-06: the context date of today becomes the storage time (_bare_today_to_now, above).
             final_metadata['event_time'] = event_time.isoformat()
             final_metadata['event_time_extraction'] = 'context_approximate'
             final_metadata['event_time_confidence'] = 'low'
@@ -304,10 +327,20 @@ class StorageMixin:
                 for e in kg_entity_payload
             ]
 
-        # 🔥 计算embedding (混合检索)
+        # 🔥 计算embedding (混合检索) — 关键词注入提升向量质量
         if self.embedding_service:
             try:
-                embedding = await self.embedding_service.encode_text(content)
+                # 借鉴 MAGMA: 把实体和关键词拼在内容后面再做 embedding
+                # 这让向量对关键实体更敏感，不依赖模型能力
+                enriched = content
+                kw_parts = []
+                if final_entities:
+                    kw_parts.extend(e.lower() for e in final_entities[:8])
+                if final_metadata.get('event_time'):
+                    kw_parts.append(str(final_metadata['event_time'])[:10])
+                if kw_parts:
+                    enriched = f"{content} [KEYWORDS: {' '.join(kw_parts)}]"
+                embedding = await self.embedding_service.encode_text(enriched)
                 memory.embedding = embedding.tolist() if hasattr(embedding, 'tolist') else embedding
             except (RuntimeError, ValueError) as e:
                 logger.warning(f"Failed to compute embedding: {e}")
@@ -342,11 +375,10 @@ class StorageMixin:
             )
 
         # 存储到本地列表/缓存 (for backward compatibility)
-        self.memories.append(memory)
-        self.memory_dict[memory.id] = memory
-
-        # 更新索引
-        self._update_indexes(memory)
+        async with self._memory_write_lock:
+            self.memories.append(memory)
+            self.memory_dict[memory.id] = memory
+            self._update_indexes(memory)
 
         # 🔥 V2.0: StoryArc 时间线集成 - 解决 Temporal 准确率问题
         await self._add_to_story_arc(memory, event_time, extraction_method)
@@ -378,9 +410,13 @@ class StorageMixin:
         # 🧠 Plan C: 自动巩固重要记忆 - 使用LLM动态决策
         should_consolidate = False
         if self.temporal_lobe:
-            should_consolidate = await self._should_consolidate_memory(memory)
-            if should_consolidate:
-                await self._consolidate_to_temporal_lobe(memory)
+            from src.coordination import deferred_write
+            if deferred_write.enabled():  # v3: LLM decision moves to offline consolidation
+                deferred_write.enqueue("consolidate", {"memory_id": memory.id})
+            else:
+                should_consolidate = await self._should_consolidate_memory(memory)
+                if should_consolidate:
+                    await self._consolidate_to_temporal_lobe(memory)
 
         # 🎯 P3: 日志显示提取的信息
         if extracted_entities or extracted_relations:
@@ -512,6 +548,13 @@ class StorageMixin:
 
         if extraction_method not in HIGH_CONFIDENCE_METHODS:
             logger.debug(f"Skipping StoryArc: low confidence method '{extraction_method}' for memory {memory.id}")
+            return
+
+        from src import story as _story
+        if _story.enabled():
+            # 2026-10-12: v1 keeps one process-wide timeline (get_story_arc_manager is a singleton), so in a
+            # multi-scope service the owner's events reached every scope, guests' included. With v2 on, v1 is
+            # neither written nor read.
             return
 
         try:
@@ -685,6 +728,11 @@ class StorageMixin:
         if is_new_event or self.current_event_id is None:
             self.current_event_id = f"event_{timestamp.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
+        # 🔥 2026-03-31: 先从原始 content 提取事件时间（需要 [Context:] 标记）
+        _raw_content_for_date = content
+        # 然后剥离，保留干净内容用于存储和 embedding
+        content = _re.sub(r'\[Context:[^\]]*\]\s*', '', content).strip()
+
         # 🔥 FIX: 自动提取实体和关系 (复用 store_memory 的逻辑)
         extracted_entities: List[str] = []
         extracted_relations: List[Dict[str, Any]] = []
@@ -737,9 +785,9 @@ class StorageMixin:
             # 但 event_time 应该从内容中提取 (处理 "yesterday", "last week" 等)
             reference_time = timestamp or storage_time
 
-            # 先尝试从内容中提取事件时间
+            # 先尝试从原始内容（含 [Context:]）中提取事件时间
             event_time, extraction_method = extract_event_time_from_content(
-                content=content,
+                content=_raw_content_for_date,
                 metadata=final_metadata,
                 fallback_time=reference_time  # 用会话时间作为参考和fallback
             )
@@ -750,6 +798,7 @@ class StorageMixin:
             LOW_CONFIDENCE_METHODS = ('context',)  # context=对话日期，作为近似值
 
             # 记录事件时间信息
+            event_time = _bare_today_to_now(event_time, storage_time)
             if event_time and extraction_method in HIGH_CONFIDENCE_METHODS:
                 # 高置信度: 明确提取的时间
                 final_metadata['event_time'] = event_time.isoformat()
@@ -806,10 +855,36 @@ class StorageMixin:
                 for e in kg_entity_payload
             ]
 
-        # 🔥 计算embedding
+        # Multimodal memory: pictures and the caller's metadata of the write in progress (src/memory/media.py)
+        from src.memory import media as _media
+        media_scope, media_records = _media.take_media()
+        if media_records:
+            memory.metadata['media'] = media_records
+        client_meta = _media.client_meta()
+        if client_meta:
+            memory.metadata['client'] = client_meta
+
+        # 🔥 计算embedding — 关键词注入
         if self.embedding_service:
             try:
-                embedding = await self.embedding_service.encode_text(content)
+                enriched = content
+                kw_parts = []
+                if final_entities:
+                    kw_parts.extend(e.lower() for e in final_entities[:8])
+                if final_metadata.get('event_time'):
+                    kw_parts.append(str(final_metadata['event_time'])[:10])
+                if kw_parts:
+                    enriched = f"{content} [KEYWORDS: {' '.join(kw_parts)}]"
+                embedding = None
+                image_url = _media.stored_data_url(media_scope, media_records[0]) if media_records else None
+                if image_url and hasattr(self.embedding_service, 'encode_media'):
+                    try:    # one vector from the words and the first picture together
+                        embedding = await self.embedding_service.encode_media(enriched, image_url)
+                        memory.metadata['embedding_modality'] = 'text+image'
+                    except Exception as e:  # the embedding server may be text-only: the memory is still stored
+                        logger.warning(f"Multimodal embedding failed, using text only: {e}")
+                if embedding is None:
+                    embedding = await self.embedding_service.encode_text(enriched)
                 memory.embedding = embedding.tolist() if hasattr(embedding, 'tolist') else embedding
             except (RuntimeError, ValueError) as e:
                 logger.warning(f"Failed to compute embedding: {e}")
@@ -820,11 +895,10 @@ class StorageMixin:
         storage_result = await self.storage_adapter.store_memory(memory_dict)
 
         # 存储到本地列表/缓存 (for backward compatibility)
-        self.memories.append(memory)
-        self.memory_dict[memory.id] = memory
-
-        # 更新所有索引 (包括event_index)
-        self._update_indexes(memory)
+        async with self._memory_write_lock:
+            self.memories.append(memory)
+            self.memory_dict[memory.id] = memory
+            self._update_indexes(memory)
 
         # 🔥 V2.0: StoryArc 时间线集成 - 解决 Temporal 准确率问题
         await self._add_to_story_arc(memory, event_time, extraction_method)
@@ -853,9 +927,13 @@ class StorageMixin:
 
         # 自动巩固重要记忆 - 使用LLM动态决策
         if self.temporal_lobe:
-            should_consolidate = await self._should_consolidate_memory(memory)
-            if should_consolidate:
-                await self._consolidate_to_temporal_lobe(memory)
+            from src.coordination import deferred_write
+            if deferred_write.enabled():  # v3: LLM decision moves to offline consolidation
+                deferred_write.enqueue("consolidate", {"memory_id": memory.id})
+            else:
+                should_consolidate = await self._should_consolidate_memory(memory)
+                if should_consolidate:
+                    await self._consolidate_to_temporal_lobe(memory)
 
         # 🔥 2025-12-11 修复: 传入提取的实体和关系，否则KG永远为空!
         await self._update_knowledge_graph(memory, kg_entity_payload, extracted_relations)

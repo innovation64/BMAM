@@ -86,12 +86,16 @@ class ConfidenceCalibrator:
     3. save/load_calibration(): 持久化校准状态
     """
 
-    def __init__(self, data_dir: Optional[str] = None):
+    def __init__(self, data_dir: Optional[str] = None, *, legacy_paths=None):
         """
         初始化校准器
 
         Args:
             data_dir: 校准数据存储目录
+            legacy_paths: Phase 6.5a — additional read-only paths
+                consulted when the primary file is missing. The
+                default-scope ScopePathResolver feeds this with
+                the historical data/state/calibration_state.json.
         """
         self.config = CALIBRATION_CONFIG.copy()
 
@@ -107,6 +111,8 @@ class ConfidenceCalibrator:
             self.data_path = Path(data_dir) / "calibration_state.json"
         else:
             self.data_path = BMAMPaths.CALIBRATION_STATE
+
+        self._legacy_paths = [Path(p) for p in (legacy_paths or [])]
 
         # 尝试加载历史校准数据
         self._load_calibration()
@@ -328,10 +334,15 @@ class ConfidenceCalibrator:
         return 0.5  # 默认中等分数
 
     def _load_calibration(self) -> bool:
-        """从文件加载校准状态"""
-        try:
-            if self.data_path.exists():
-                with open(self.data_path, 'r', encoding='utf-8') as f:
+        """从文件加载校准状态. Phase 6.5a: also consults
+        ``self._legacy_paths`` when the primary file is missing.
+        """
+        candidates = [self.data_path, *self._legacy_paths]
+        for path in candidates:
+            try:
+                if not path.exists():
+                    continue
+                with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 
                 for region_name, state_dict in data.get('regions', {}).items():
@@ -344,10 +355,10 @@ class ConfidenceCalibrator:
                         state.avg_raw_score = state_dict.get('avg_raw_score', 0.5)
                         state.last_updated = state_dict.get('last_updated', '')
 
-                logger.info(f"📂 Loaded calibration state from {self.data_path}")
+                logger.info(f"📂 Loaded calibration state from {path}")
                 return True
-        except Exception as e:
-            logger.warning(f"Failed to load calibration state: {e}")
+            except Exception as e:
+                logger.warning(f"Failed to load calibration state from {path}: {e}")
         return False
 
     def save_calibration(self) -> bool:

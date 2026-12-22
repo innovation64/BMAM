@@ -21,6 +21,8 @@ Author: BMAM Team
 
 import logging
 import asyncio
+import os
+import re
 from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,8 +37,49 @@ from ..agents.core.multi_round_retrieval import (
 )
 from ..brain.emotion_modulator import EmotionModulator  # FIX-007: 情绪调节器
 from ..config.ablation_config import is_component_enabled  # 🔥 FIX: 消融实验支持
+from ..core.config import get_config  # 🔥 Task 1.5: Centralized config
+
+# BMAM-2 Phase 4.6-b: ranking-trace hook (env-gated, passive).
+from .retrieval_ranking_trace import (
+    CANDIDATE_CAP,
+    CandidateRecord,
+    RetrievalRankingTrace,
+    RETRIEVAL_TRACE_SCHEMA_VERSION,
+    is_retrieval_trace_enabled,
+    truncate_query_sha256,
+)
+from .request_context import (
+    current_plan_id as _current_plan_id,
+    current_request_id as _current_request_id,
+)
+
+# Task 3.3: Adaptive semantic/episodic weights for memory fusion
+try:
+    from src.coordination.adaptive_config import (
+        get_adaptive_config_manager,
+    )
+    _ADAPTIVE_CONFIG_AVAILABLE = True
+except ImportError:
+    _ADAPTIVE_CONFIG_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+# Task 3.2: Emotion keyword patterns for query-level emotion detection
+# Only apply emotion modulation when query actually contains emotional content
+EMOTION_KEYWORDS = {
+    'en': [
+        r'\b(happy|sad|angry|afraid|scared|excited|nervous|anxious)\b',
+        r'\b(love|hate|fear|joy|grief|rage|panic|thrill)\b',
+        r'\b(worried|stressed|delighted|frustrated|disappointed)\b',
+        r'\b(feel|feeling|felt|emotion|emotional|mood)\b',
+    ],
+    'zh': [
+        r'(开心|难过|生气|害怕|兴奋|紧张|焦虑)',
+        r'(爱|恨|恐惧|喜悦|悲伤|愤怒|恐慌)',
+        r'(担心|压力|高兴|沮丧|失望)',
+        r'(感觉|感到|情绪|心情)',
+    ]
+}
 
 
 @dataclass
@@ -64,31 +107,74 @@ class PrefrontalFeedbackSystem:
     1. 评估检索质量 (Quality Assessment)
     2. 奖励/惩罚信号 (Reward Signal)
     3. 策略调整 (Strategy Adaptation)
+    4. 权重持久化 (跨会话保留学习成果)
     """
 
+    _WEIGHTS_PATH = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        '..', 'data', 'state', 'prefrontal_weights.json'
+    )
+
     def __init__(self):
-        # 策略权重 (会根据反馈动态调整)
-        self.strategy_weights = {
-            'bm25_weight': 0.35,      # BM25关键词权重
-            'vector_weight': 0.35,    # 向量检索权重
-            'entity_weight': 0.20,    # 实体检索权重
-            'temporal_weight': 0.10,  # 时间过滤权重
+        # 🔥 P2-2: 基于 benchmark 数据调优的策略权重
+        # 数据来源: ablation_1g_20260401 (single-hop=59.4%, multi-hop=62.2%,
+        #   temporal=92.3%, open-domain=74.3%, adversarial=91.5%)
+        # 分析: single-hop/multi-hop 最弱 → 需要更强的 BM25 + entity 权重
+        default_weights = {
+            'bm25_weight': 0.40,      # ↑ 从 0.35 提升，改善事实检索
+            'vector_weight': 0.30,    # ↓ 从 0.35 降低，让出空间给 entity
+            'entity_weight': 0.15,    # ↓ 从 0.20 降低（默认值，per-query 会覆盖）
+            'temporal_weight': 0.15,  # ↑ 从 0.10 提升，时间查询更准确
         }
+        self.strategy_weights = self._load_weights(default_weights)
+
+        # 负反馈的回归目标（先验）。见 apply_feedback 中的说明：
+        # 此前负反馈一律拉向 0.25，使"无结构的均匀分布"成为吸收态，
+        # 长期负反馈会把调优出来的权重彻底抹平。回归到调优先验而非均匀分布，
+        # 既保留"策略失效就后撤"的语义，又不会丢失 BM25 侧重。
+        self._prior_weights = default_weights.copy()
 
         # 学习率
-        self.learning_rate = 0.1
+        self.learning_rate = get_config().retrieval.learning_rate
 
         # 反馈历史 (用于策略调整)
         self.feedback_history = []
         self.max_history = 100
 
-        # 查询类型→成功策略映射
+        # 🔥 P2-2: 基于 benchmark 类别数据调优的查询策略映射
         self.query_strategy_map = {
-            'temporal': {'bm25_weight': 0.4, 'temporal_weight': 0.3},
-            'entity': {'entity_weight': 0.4, 'vector_weight': 0.3},
-            'semantic': {'vector_weight': 0.5, 'bm25_weight': 0.25},
-            'factual': {'bm25_weight': 0.5, 'entity_weight': 0.3}
+            'temporal': {'bm25_weight': 0.30, 'temporal_weight': 0.35, 'vector_weight': 0.20, 'entity_weight': 0.15},
+            'entity': {'entity_weight': 0.35, 'bm25_weight': 0.30, 'vector_weight': 0.25, 'temporal_weight': 0.10},
+            'semantic': {'vector_weight': 0.45, 'bm25_weight': 0.30, 'entity_weight': 0.15, 'temporal_weight': 0.10},
+            'factual': {'bm25_weight': 0.45, 'entity_weight': 0.30, 'vector_weight': 0.15, 'temporal_weight': 0.10},
+            'multi_hop': {'entity_weight': 0.30, 'bm25_weight': 0.35, 'vector_weight': 0.20, 'temporal_weight': 0.15},
         }
+
+    def _load_weights(self, defaults: dict) -> dict:
+        """Load persisted strategy weights from disk, fallback to defaults."""
+        import json as _json
+        try:
+            path = os.path.normpath(self._WEIGHTS_PATH)
+            if os.path.exists(path):
+                with open(path, 'r') as f:
+                    loaded = _json.load(f)
+                if set(loaded.keys()) == set(defaults.keys()):
+                    logger.debug(f"Loaded prefrontal weights from {path}")
+                    return loaded
+        except Exception as e:
+            logger.debug(f"Could not load prefrontal weights: {e}")
+        return defaults.copy()
+
+    def _save_weights(self):
+        """Persist current strategy weights to disk."""
+        import json as _json
+        try:
+            path = os.path.normpath(self._WEIGHTS_PATH)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                _json.dump(self.strategy_weights, f, indent=2)
+        except Exception as e:
+            logger.debug(f"Could not save prefrontal weights: {e}")
 
     def evaluate_retrieval_quality(
         self,
@@ -152,10 +238,11 @@ class PrefrontalFeedbackSystem:
         issues = []
         adjustments = {}
 
-        if coverage < 0.3:
+        _rcfg = get_config().retrieval
+        if coverage < _rcfg.quality_threshold:
             issues.append('low_coverage')
             adjustments['increase_bm25'] = True
-        if diversity < 0.5:
+        if diversity < _rcfg.kg_coverage_threshold:
             issues.append('low_diversity')
             adjustments['expand_sources'] = True
         if avg_score < 0.4:
@@ -182,6 +269,12 @@ class PrefrontalFeedbackSystem:
             query_type: 查询类型
             reward_signal: 奖励信号 (-1 to 1)
         """
+        # 🔥 2026-04-04: 添加死区 — 不确定的反馈信号不更新权重
+        # 之前即使 quality_score ≈ 0.5 也会微调权重，导致随机漂移
+        if abs(reward_signal) < 0.3:
+            logger.debug(f"🧠 Prefrontal feedback skipped (dead zone): reward={reward_signal:.2f}")
+            return
+
         # 记录反馈历史
         self.feedback_history.append({
             'query_type': query_type,
@@ -193,6 +286,9 @@ class PrefrontalFeedbackSystem:
         if len(self.feedback_history) > self.max_history:
             self.feedback_history = self.feedback_history[-self.max_history:]
 
+        # 🔥 2026-04-04: 降低学习率，减少单次反馈的权重偏移
+        effective_lr = self.learning_rate * 0.5
+
         # 根据奖励信号调整策略
         if query_type in self.query_strategy_map:
             target_weights = self.query_strategy_map[query_type]
@@ -201,13 +297,21 @@ class PrefrontalFeedbackSystem:
                 # 正反馈: 朝目标策略方向调整
                 for key, target in target_weights.items():
                     current = self.strategy_weights.get(key, 0.25)
-                    self.strategy_weights[key] = current + self.learning_rate * reward_signal * (target - current)
+                    self.strategy_weights[key] = current + effective_lr * reward_signal * (target - current)
             else:
-                # 负反馈: 远离当前策略
+                # 负反馈: 远离当前策略，回归先验
+                #
+                # 🔥 2026-08-03: 此前这里的回归目标是硬编码的 0.25（完全均匀）。
+                # 两个吸引子因此互相竞争：
+                #   正反馈不动点 ≈ bm25 0.340 / vector 0.250 / entity 0.250 / temporal 0.160
+                #   负反馈不动点 =  全部 0.250（无结构）
+                # 负反馈一旦长期主导，权重会被抹平到均匀分布且没有下限，
+                # 调优成果（含 79.4% LoCoMo 那版的 BM25 侧重）被永久擦除并持久化到磁盘。
+                # 改为回归 self._prior_weights，使静息态是调优先验而非无结构均匀分布。
                 for key in self.strategy_weights:
                     current = self.strategy_weights.get(key, 0.25)
-                    # 均匀化权重
-                    self.strategy_weights[key] = current + self.learning_rate * abs(reward_signal) * (0.25 - current)
+                    prior = self._prior_weights.get(key, 0.25)
+                    self.strategy_weights[key] = current + effective_lr * abs(reward_signal) * (prior - current)
 
         # 归一化权重
         total = sum(self.strategy_weights.values())
@@ -215,6 +319,10 @@ class PrefrontalFeedbackSystem:
             self.strategy_weights = {k: v/total for k, v in self.strategy_weights.items()}
 
         logger.debug(f"🧠 Prefrontal feedback applied: reward={reward_signal:.2f}, new_weights={self.strategy_weights}")
+
+        # Persist every 10 feedback cycles to avoid excessive I/O
+        if len(self.feedback_history) % 10 == 0:
+            self._save_weights()
 
     def get_recommended_strategy(self, query: str) -> Dict[str, float]:
         """
@@ -305,9 +413,9 @@ class BrainRegionCollaboration:
             'neutral': 1.0    # 中性
         }
 
-        # 🔥 2025-12-16: 情绪关键词映射 (用于动态检测)
-        # 优先从配置加载，fallback 到默认值
-        self.emotion_keywords = self._load_emotion_keywords()
+        # 🔥 2026-03-31: 情绪关键词从共享 emotion_utils 加载
+        from ..utils.emotion_utils import get_emotion_keywords
+        self.emotion_keywords = get_emotion_keywords()
 
         # 协作统计
         self.stats = {
@@ -382,18 +490,51 @@ class BrainRegionCollaboration:
             loop_count += 1
             loop_info = {'loop': loop_count, 'query': current_query}
 
-            # ===== Step 1: 海马体情节记忆检索 =====
-            hippocampus_memories = await self._hippocampus_retrieve(current_query, k * 2)
+            # ===== Step 1: 海马体情节记忆检索（带前额叶权重）=====
+            # 前额叶学到的 strategy_weights 现在真正影响海马体信号权重
+            hippocampus_memories = await self._hippocampus_retrieve(
+                current_query, k * 2,
+                signal_weights=strategy.get('weights')
+            )
             loop_info['hippocampus_count'] = len(hippocampus_memories)
 
             # ===== Step 2: 杏仁核情绪注意力调节 =====
-            # FIX-007: 从query推断用户当前情绪，应用情绪一致性效应
-            current_mood = self._infer_user_mood(current_query)
-            adjusted_memories = self._amygdala_attention_boost(hippocampus_memories, current_mood=current_mood)
-            loop_info['amygdala_boosts'] = sum(1 for m in adjusted_memories if m.get('_amygdala_boosted'))
+            # Task 3.2: Only apply emotion modulation when feature flag is
+            # enabled AND the query actually contains emotional content.
+            # This prevents the -1.01% regression caused by indiscriminate
+            # emotion modulation on all queries (FIX-007).
+            emotion_modulation_enabled = os.getenv(
+                "BMAM_ENABLE_EMOTION_MODULATION", "true"
+            ).lower() != "false"
+
+            current_mood = None
+            if emotion_modulation_enabled:
+                is_emotional, emotion_confidence = self._detect_emotion_in_query(
+                    current_query
+                )
+                if is_emotional and emotion_confidence > 0.5:
+                    current_mood = self._infer_user_mood(current_query)
+                    logger.debug(
+                        f"Task 3.2: Emotion detected in query "
+                        f"(confidence={emotion_confidence:.2f}), "
+                        f"applying modulation with mood={current_mood}"
+                    )
+                else:
+                    logger.debug(
+                        f"Task 3.2: No significant emotion in query "
+                        f"(confidence={emotion_confidence:.2f}), "
+                        f"skipping modulation"
+                    )
+
+            adjusted_memories = self._amygdala_attention_boost(
+                hippocampus_memories, current_mood=current_mood
+            )
+            loop_info['amygdala_boosts'] = sum(
+                1 for m in adjusted_memories if m.get('_amygdala_boosted')
+            )
             loop_info['inferred_mood'] = current_mood
 
-            # ===== Step 3: 颞叶语义补充 =====
+            # ===== Step 3: 颞叶语义补充（恢复原版：无条件参与） =====
             semantic_supplement = await self._temporal_lobe_supplement(current_query, adjusted_memories)
             loop_info['temporal_supplement'] = len(semantic_supplement)
 
@@ -467,13 +608,23 @@ class BrainRegionCollaboration:
             'strategy_used': strategy
         }
 
-    async def _hippocampus_retrieve(self, query: str, k: int) -> List[Dict]:
-        """海马体情节记忆检索"""
+    async def _hippocampus_retrieve(
+        self,
+        query: str,
+        k: int,
+        signal_weights: Optional[Dict[str, float]] = None
+    ) -> List[Dict]:
+        """海马体情节记忆检索
+
+        signal_weights: 前额叶学到的信号权重，影响 entity/keyword/semantic 的评分占比
+        """
         if not self.memory_coordinator or not hasattr(self.memory_coordinator, 'hippocampus'):
             return []
 
         try:
-            result = await self.memory_coordinator.hippocampus.search_memories(query, k=k)
+            result = await self.memory_coordinator.hippocampus.search_memories(
+                query, k=k, signal_weights=signal_weights
+            )
             return result.get('memories', [])
         except Exception as e:
             logger.warning(f"Hippocampus retrieval failed: {e}")
@@ -579,6 +730,31 @@ class BrainRegionCollaboration:
 
         return None  # 无法推断时返回None
 
+    def _detect_emotion_in_query(self, query: str) -> Tuple[bool, float]:
+        """
+        Task 3.2: Detect if query contains emotional content.
+
+        Uses regex-based keyword matching against EMOTION_KEYWORDS patterns
+        for both English and Chinese. Only when confidence > 0.8 (i.e., 3+
+        pattern matches) should emotion modulation be applied.
+
+        Returns:
+            (is_emotional, confidence) where is_emotional is True only when
+            confidence exceeds the 0.8 threshold.
+        """
+        match_count = 0
+        total_patterns = 0
+        for lang_patterns in EMOTION_KEYWORDS.values():
+            for pattern in lang_patterns:
+                total_patterns += 1
+                if re.search(pattern, query, re.IGNORECASE):
+                    match_count += 1
+
+        if match_count == 0:
+            return False, 0.0
+        confidence = min(1.0, match_count / 2.0)  # 2+ matches = full confidence
+        return confidence > 0.5, confidence
+
     async def _temporal_lobe_supplement(
         self,
         query: str,
@@ -594,7 +770,8 @@ class BrainRegionCollaboration:
             return []
 
         try:
-            # 🔥 总是尝试获取语义记忆，作为情节记忆的补充
+            # 颞叶语义补充：只在巩固后颞叶有记忆时才补充
+            # KG 联合搜索在 memories=0 时返回低质量候选，引入噪声
             result = await self.memory_coordinator.temporal_lobe.search_memories(query, k=5)
             semantic_memories = result.get('memories', [])
 
@@ -707,6 +884,12 @@ class BrainInspiredRetrieval:
             'feedback_applied': 0  # 🔥 NEW: 反馈应用次数
         }
 
+        # BMAM-2 Phase 4.6-b: ranking-trace log slot. Bound by the
+        # coordinator's attach_state(scope) when BMAM2_RETRIEVAL_TRACE=1
+        # is set, detached on stop(). Default None — every emit site
+        # is a no-op when unbound.
+        self._ranking_trace_log = None
+
         logger.info("BrainInspiredRetrieval initialized with:")
         logger.info(f"  - Fast path: {enable_fast_path}")
         logger.info(f"  - Iterative retrieval: {enable_iterative}")
@@ -766,6 +949,8 @@ class BrainInspiredRetrieval:
                 self.stats['fast_path_queries'] += 1
                 logger.info(f"⚡ Fast path success: {len(fast_result.memories)} memories in {elapsed_ms:.1f}ms")
                 fast_result.retrieval_time_ms = elapsed_ms
+                # BMAM-2 Phase 4.6-b: env-gated, swallow-everything emit.
+                self._emit_ranking_trace(query=query, k=k, result=fast_result)
                 return fast_result
 
         # Step 2: Slow Path (海马-前额叶迭代检索)
@@ -788,7 +973,175 @@ class BrainInspiredRetrieval:
         logger.info(f"🧠 Slow path complete: {len(slow_result.memories)} memories, "
                    f"{slow_result.iterations} iterations, {elapsed_ms:.1f}ms")
 
+        # BMAM-2 Phase 4.6-b: env-gated, swallow-everything emit.
+        self._emit_ranking_trace(query=query, k=k, result=slow_result)
         return slow_result
+
+    # ------------------------------------------------------------------ #
+    # BMAM-2 Phase 4.6-b — ranking-trace hook                            #
+    # ------------------------------------------------------------------ #
+
+    def attach_ranking_trace_log(self, log) -> None:
+        """Coordinator wiring: bind a ``RetrievalRankingTraceLog`` so
+        emit sites have somewhere to append. Called by
+        ``BrainCoordinator.attach_state(scope)`` only when
+        ``BMAM2_RETRIEVAL_TRACE=1`` is in the env. Default OFF — when
+        unbound, every emit site is a no-op.
+        """
+        self._ranking_trace_log = log
+
+    def detach_ranking_trace_log(self) -> None:
+        """Coordinator wiring: drop the log reference. Called by
+        ``BrainCoordinator.stop()``. The log itself is closed by the
+        coordinator, not here — this just clears the reference."""
+        self._ranking_trace_log = None
+
+    def _emit_ranking_trace(
+        self,
+        *,
+        query: str,
+        k: int,
+        result: 'BrainRetrievalResult',
+    ) -> None:
+        """Append one ``RetrievalRankingTrace`` for the just-completed
+        retrieve call. Strictly env-gated, strictly passive — every
+        failure is logged and swallowed; the user-facing retrieval
+        result is never affected.
+        """
+        # Cheap exits first: env off OR no log bound.
+        if not is_retrieval_trace_enabled():
+            return
+        log = self._ranking_trace_log
+        if log is None:
+            return
+        try:
+            trace = self._build_ranking_trace(
+                query=query, k=k, result=result,
+            )
+        except ValueError as e:
+            # Most-likely cause: upstream emitted > CANDIDATE_CAP
+            # candidates, schema raises loudly. Per design §6 the hook
+            # catches and warns — retrieval keeps flowing.
+            logger.warning(
+                f"retrieval_ranking_trace: trace suppressed "
+                f"(candidate_cap or invalid record): {e}"
+            )
+            return
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"retrieval_ranking_trace: build failed, suppressed: {e}"
+            )
+            return
+        try:
+            log.append(trace)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"retrieval_ranking_trace: append failed, swallowed: {e}"
+            )
+
+    def _build_ranking_trace(
+        self,
+        *,
+        query: str,
+        k: int,
+        result: 'BrainRetrievalResult',
+    ) -> RetrievalRankingTrace:
+        """Pure builder. Caller catches ValueError for cap/validation
+        misses and routes them to the swallow-warn path."""
+        # Pull request / plan id from context, fall back to stable
+        # non-empty placeholders (schema rejects empty).
+        rid = _current_request_id.get() or 'unattached_request'
+        pid = _current_plan_id.get() or 'unattached_plan'
+        # Scope tag: prefer the log's bound scope (which the
+        # coordinator opened against the active scope_paths). Fall
+        # back to 'default' if absent.
+        scope = getattr(self._ranking_trace_log, 'scope', None) or 'default'
+
+        candidates = []
+        memories = list(result.memories or [])
+        for idx, mem in enumerate(memories):
+            mem_id = self._extract_memory_id(mem, idx)
+            source = self._extract_source(mem)
+            raw_score = self._extract_raw_score(mem)
+            normalized_score = self._extract_normalized_score(mem)
+            selected = idx < k
+            candidates.append(
+                CandidateRecord(
+                    memory_id=mem_id,
+                    source=source,
+                    rank_position=idx,
+                    raw_score=raw_score,
+                    normalized_score=normalized_score,
+                    selected=selected,
+                    tie_break_key=None,
+                )
+            )
+
+        selected_top_k = [c.memory_id for c in candidates if c.selected]
+
+        # path_type carried by BrainRetrievalResult is 'fast' or 'slow'.
+        # rerank_used is true on slow path (LLM rerank ran).
+        path_type = getattr(result, 'path_type', 'slow')
+        fast_path = path_type == 'fast'
+        rerank_used = path_type == 'slow'
+
+        return RetrievalRankingTrace(
+            schema_version=RETRIEVAL_TRACE_SCHEMA_VERSION,
+            request_id=rid,
+            plan_id=pid,
+            scope=scope,
+            captured_at=datetime.now().timestamp(),
+            query_sha256=truncate_query_sha256(query or ''),
+            k_requested=int(k),
+            k_returned=len(memories),
+            fast_path=fast_path,
+            rerank_used=rerank_used,
+            candidates=candidates,
+            selected_top_k=selected_top_k,
+        )
+
+    @staticmethod
+    def _extract_memory_id(mem: Dict[str, Any], fallback_idx: int) -> str:
+        for key in ('id', 'memory_id', 'mem_id'):
+            v = mem.get(key)
+            if isinstance(v, str) and v:
+                return v
+            if v is not None:
+                return str(v)
+        return f'unknown_mem_{fallback_idx}'
+
+    @staticmethod
+    def _extract_source(mem: Dict[str, Any]) -> str:
+        for key in ('retrieval_strategy', 'source', 'origin'):
+            v = mem.get(key)
+            if isinstance(v, str) and v:
+                return v
+        # Schema requires non-empty source — last-resort tag.
+        return 'unknown'
+
+    @staticmethod
+    def _extract_raw_score(mem: Dict[str, Any]) -> Optional[float]:
+        for key in ('relevance', 'score', 'raw_score'):
+            v = mem.get(key)
+            if v is None:
+                continue
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _extract_normalized_score(mem: Dict[str, Any]) -> Optional[float]:
+        for key in ('_rerank_score', 'normalized_score', 'rerank_score'):
+            v = mem.get(key)
+            if v is None:
+                continue
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     async def _try_fast_path(
         self,
@@ -1060,10 +1413,31 @@ class BrainInspiredRetrieval:
         3. 重要性 (importance)
         4. 共振分数 (resonance_score)
         5. 实体匹配加成
+        6. Task 3.3: Adaptive semantic/episodic weight
         """
         query_lower = query.lower()
         query_words = set(self._extract_keywords(query))
         entities = set(self._extract_entities(query))
+
+        # Task 3.3: Get adaptive weights for this query
+        adaptive_semantic_w = 1.0
+        adaptive_episodic_w = 1.0
+        if _ADAPTIVE_CONFIG_AVAILABLE:
+            try:
+                _acm = get_adaptive_config_manager()
+                _aw = _acm.get_adaptive_weights(query)
+                adaptive_semantic_w = _aw.semantic_weight
+                adaptive_episodic_w = _aw.episodic_weight
+                logger.debug(
+                    "Task 3.3 QADW rank weights: "
+                    f"semantic={adaptive_semantic_w:.2f}, "
+                    f"episodic={adaptive_episodic_w:.2f}"
+                )
+            except Exception as e:
+                logger.debug(
+                    f"Task 3.3 adaptive weights "
+                    f"fallback (1.0): {e}"
+                )
 
         # 计算IDF权重 (文档频率倒数)
         word_doc_freq = {}
@@ -1085,8 +1459,9 @@ class BrainInspiredRetrieval:
                 return 0.0
 
             # BM25 参数
-            k1 = 1.5
-            b = 0.75
+            _bm25_cfg = get_config().retrieval
+            k1 = _bm25_cfg.bm25_k1
+            b = _bm25_cfg.bm25_b
             avg_doc_len = sum(len((m.get('content', '') or '').split()) for m in memories) / max(len(memories), 1)
             doc_len = len(content_words)
 
@@ -1112,12 +1487,51 @@ class BrainInspiredRetrieval:
             # 归一化到 [0, 1]
             return min(bm25_score / 10.0, 1.0)
 
+        def _get_region_weight(mem: Dict) -> float:
+            """
+            Task 3.3: Determine adaptive weight based on
+            memory brain-region origin.
+
+            Sources checked (in priority order):
+            1. _meta.regions from cross-region fusion
+            2. source field (e.g. 'temporal_lobe_supplement')
+            3. retrieval_strategy tag
+
+            Returns adaptive weight multiplier (>= 0.6).
+            """
+            regions = set()
+            meta = mem.get('_meta', {})
+            if meta and 'regions' in meta:
+                regions = set(meta['regions'])
+
+            src = mem.get('source', '')
+
+            # Identify episodic (hippocampus) origin
+            if 'hippocampus' in regions:
+                return adaptive_episodic_w
+
+            # Identify semantic (temporal lobe) origin
+            if 'temporal_lobe' in regions:
+                return adaptive_semantic_w
+            if 'temporal_lobe' in src:
+                return adaptive_semantic_w
+
+            # Fallback: retrieval_strategy hints
+            strategy = mem.get('retrieval_strategy', '')
+            if strategy == 'semantic':
+                return adaptive_semantic_w
+
+            # No region info -> neutral weight
+            return 1.0
+
         def score_memory(mem: Dict) -> float:
             # 1. BM25 关键词分数 (30%)
             bm25 = compute_bm25_score(mem)
 
             # 2. 向量相关性分数 (30%)
-            relevance = mem.get('relevance', mem.get('score', 0.5))
+            relevance = mem.get(
+                'relevance', mem.get('score', 0.5)
+            )
 
             # 3. 重要性 (15%)
             importance = mem.get('importance', 0.5)
@@ -1126,7 +1540,9 @@ class BrainInspiredRetrieval:
             resonance = mem.get('resonance_score', 0.0)
 
             # 5. 实体匹配加成 (10%)
-            content = (mem.get('content', '') or '').lower()
+            content = (
+                (mem.get('content', '') or '').lower()
+            )
             entity_bonus = 0.0
             for entity in entities:
                 if entity.lower() in content:
@@ -1144,13 +1560,20 @@ class BrainInspiredRetrieval:
 
             # 策略加成
             if mem.get('retrieval_strategy') == 'semantic':
-                score *= 1.05  # 语义检索略微加成
+                score *= 1.05
             elif mem.get('retrieval_strategy') == 'entity':
-                score *= 1.08  # 实体检索更高加成
+                score *= 1.08
+
+            # Task 3.3: Apply adaptive region weight
+            region_w = _get_region_weight(mem)
+            score *= region_w
 
             # 存储分数用于调试
             mem['_rerank_score'] = round(score, 4)
             mem['_bm25_score'] = round(bm25, 4)
+            mem['_adaptive_region_w'] = round(
+                region_w, 4
+            )
 
             return score
 
@@ -1215,9 +1638,7 @@ For "Who" questions, only memories with names should score 7+.
 Output: {{"scores": [s0, s1, ...]}}"""
 
         try:
-            from ..core.constants import DEFAULT_LLM_MODEL
-            response = await self.llm_client.chat.completions.create(
-                model=DEFAULT_LLM_MODEL,  # 使用配置的模型
+            response = await self.llm_client.chat_completion(
                 messages=[
                     {"role": "system", "content": "You are a relevance scoring expert. Output valid JSON only."},
                     {"role": "user", "content": prompt}

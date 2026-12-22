@@ -10,22 +10,37 @@
 
 **English | [中文](README_CN.md)**
 
-> **The first brain-inspired multi-agent memory framework for long-term conversational AI**
+> **A pluggable soul substrate for AI agents — brain-inspired memory that IS the soul, not just stores it**
 
 > [!NOTE]
 > This project is a **preliminary exploration** of applying brain-inspired mechanisms to LLM memory systems. We are actively improving the framework — contributions, feedback, and discussions are welcome! Please open an issue if you have suggestions or find bugs.
 
-BMAM implements a multi-agent memory system inspired by human brain memory mechanisms. It addresses the **Soul Erosion** problem—the gradual degradation of an AI agent's identity and behavioral consistency due to memory failures—through coordinated brain-region agents.
+Memory is not a tool the soul uses — **memory is the soul itself**. A person who loses their memories loses who they are. BMAM is a pluggable, LLM-agnostic memory system that gives any AI agent a persistent identity: experiences, emotional imprints, values, habits, and preferences that survive across sessions, across LLM engines, and across host systems.
+
+BMAM addresses the **Soul Erosion** problem — the gradual degradation of an AI agent's identity and behavioral consistency due to memory failures — through 5 coordinated brain-region agents implementing the complete biological memory lifecycle: **encode → consolidate → retrieve → reflect → detect distortion → forget → reconsolidate**.
 
 ## Key Features
 
-- **Brain-Region Specialization**: 5 specialized agents (Hippocampus, Temporal Lobe, Amygdala, Prefrontal Cortex, Basal Ganglia)
-- **StoryArc Timeline**: Explicit temporal indexing for "when/how long/before-after" queries
-- **Hybrid Retrieval**: BM25 + Dense Vectors + Knowledge Graph + Timeline fusion
-- **Soul Portability**: Export/import memory archives (.bma format) for identity transfer
-- **HRM Integration**: Hierarchical Recurrent Memory for multi-timescale organization
+- **Brain-Region Specialization**: 5 specialized agents (Hippocampus, Temporal Lobe, Amygdala, Prefrontal Cortex, Basal Ganglia) with biologically-inspired coordination
+- **Complete Memory Lifecycle**: 5 background loops — consolidation (full brain-region replay), reconsolidation, reflection, distortion detection, and forgetting (silent engrams, not deletion)
+- **Hybrid Retrieval**: BM25 + Dense Vectors + Knowledge Graph + Entity Index — 4-signal "winner-take-all" fusion with collaborative boost
+- **Soul Portability**: Export/import memory archives (.bma format) for identity transfer across systems
+- **LLM-Agnostic**: Works with any LLM at GPT-4o-mini level or above — soul consistency guaranteed by structured storage, not prompt engineering
+- **Pluggable Architecture**: REST API service — any agent system (ARIA, AURA, NEXUS, or third-party) can plug in BMAM as its memory
+- **HRM Integration**: Hierarchical Recurrent Memory for multi-timescale organization (fast: Hippocampus τ=1, slow: Prefrontal τ=10)
+- **Online Learning**: Q-learning (BasalGanglia), strategy feedback (PrefrontalFeedback), continuous learning loop, adaptive memory shaping
+
+## What is new in 2.0
+
+This branch (`bmam-2.0`) turns BMAM into a memory service that runs continuously: separate stores per memory owner
+(scopes), an opt-in retrieval loop without LLM calls, write-time LLM work deferred to offline consolidation, StoryArc v2,
+multimodal memories, accounts and quotas. See the [CHANGELOG](CHANGELOG.md). The version that accompanies the paper is on
+`main`.
 
 ## Performance
+
+> Measured with BMAM 1.0 (the version in the paper); not yet re-measured with 2.0.
+
 
 | Benchmark | Scale | Accuracy | Note |
 |-----------|-------|----------|------|
@@ -49,43 +64,53 @@ We introduce **Soul Erosion** as a framework for understanding AI memory failure
 
 | Erosion Type | Problem | BMAM Solution |
 |--------------|---------|---------------|
-| **Temporal** | Loses track of *when* events occurred | StoryArc timeline indexing |
-| **Semantic** | Facts become inconsistent | Hippocampus→Temporal Lobe consolidation |
-| **Identity** | User preferences forgotten | Amygdala salience tagging |
+| **Temporal** | Loses track of *when* events occurred | StoryArc timeline + relative date resolution |
+| **Semantic** | Facts become inconsistent | Hippocampus→Temporal Lobe consolidation + KG |
+| **Identity** | User preferences forgotten | Amygdala salience + ValueProfile + PersonaMemory |
+| **Behavioral** | Habits and patterns lost | Basal Ganglia procedural memory + Q-learning |
+| **Emotional** | Emotional context decays | Amygdala tagging during consolidation replay |
+| **Distortion** | Memories corrupted over time | MemoryDistortionAgent detection + flagging |
 
-**Key insight**: No single memory mechanism can prevent all erosion types. BMAM's multi-agent design provides complementary protections.
+**Key insight**: No single memory mechanism can prevent all erosion types. BMAM's multi-agent design provides complementary protections through the **complete biological memory lifecycle** — not just store-and-retrieve, but consolidate, reflect, detect distortion, and adaptively forget.
 
 ## Architecture
 
 ```
-                    BrainInspiredCoordinator
-    ┌─────────────────────────────────────────────────────┐
-    │                                                     │
-    │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐   │
-    │  │ Hippocampus │ │Temporal Lobe│ │   Amygdala  │   │
-    │  │ (Episodic)  │ │(Semantic+KG)│ │ (Salience)  │   │
-    │  └─────────────┘ └─────────────┘ └─────────────┘   │
-    │                                                     │
-    │  ┌─────────────────────────┐ ┌─────────────────┐   │
-    │  │  Prefrontal Cortex      │ │  Basal Ganglia  │   │
-    │  │  (Working Memory +      │ │  (Procedural +  │   │
-    │  │   Routing Control)      │ │   Patterns)     │   │
-    │  └─────────────────────────┘ └─────────────────┘   │
-    │                                                     │
-    │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐   │
-    │  │  StoryArc   │ │  Temporal   │ │   Hybrid    │   │
-    │  │ (Timeline)  │ │  Reasoning  │ │  Retrieval  │   │
-    │  └─────────────┘ └─────────────┘ └─────────────┘   │
-    └─────────────────────────────────────────────────────┘
+                         BrainInspiredCoordinator
+    ┌──────────────────────────────────────────────────────────┐
+    │                                                          │
+    │   ┌─────────────┐  ┌─────────────┐  ┌─────────────┐     │
+    │   │ Hippocampus │  │Temporal Lobe│  │   Amygdala  │     │
+    │   │ (Episodic)  │  │(Semantic+KG)│  │ (Emotion)   │     │
+    │   └──────┬──────┘  └──────┬──────┘  └──────┬──────┘     │
+    │          │                │                │             │
+    │   ┌──────┴────────────────┴────────────────┴──────┐     │
+    │   │           Consolidation Replay                │     │
+    │   │   (Sleep: Hippocampus → ALL brain regions)    │     │
+    │   └───────────────────────────────────────────────┘     │
+    │          │                │                │             │
+    │   ┌──────┴──────┐  ┌─────┴───────┐  ┌────┴────────┐   │
+    │   │ Prefrontal  │  │Basal Ganglia│  │  Thalamus   │   │
+    │   │ (Working    │  │(Procedural  │  │  (Gating +  │   │
+    │   │  Memory)    │  │ + Q-learn)  │  │   HRM)      │   │
+    │   └─────────────┘  └─────────────┘  └─────────────┘   │
+    │                                                          │
+    │   Background Loops:                                      │
+    │   Consolidate → Reconsolidate → Reflect → Distort → Forget
+    └──────────────────────────────────────────────────────────┘
+            │                                    │
+      REST API (:8100)                    .bma export/import
+      /v1/brain/*                         (Soul Transfer)
 ```
 
 | Brain Region | Function | Anti-Erosion Role |
 |--------------|----------|-------------------|
 | **Hippocampus** | Episodic memory encoding | Temporal anchoring with StoryArc |
 | **Temporal Lobe** | Semantic memory + KG | Fact stability via consolidation |
-| **Amygdala** | Salience tagging | Identity protection |
-| **Prefrontal** | Working memory + routing | Context coherence |
-| **Basal Ganglia** | Procedural patterns | Behavioral consistency |
+| **Amygdala** | Emotion tagging + consolidation replay | Identity & emotional imprint protection |
+| **Prefrontal** | Working memory + routing | Context coherence + task coordination |
+| **Basal Ganglia** | Procedural memory + Q-learning | Behavioral consistency + adaptive skill selection |
+| **Thalamus** | HRM gating + region activation | Multi-timescale coordination |
 
 ## Installation
 
@@ -250,6 +275,12 @@ python evaluation/benchmarks/soul_portability/test_soul_portability.py --questio
 ```
 BMAM/
 ├── src/
+│   ├── api/                         # FastAPI REST API middleware
+│   │   ├── app.py                   # Application factory
+│   │   ├── routes/                  # memories, search, brain, archives, system, websocket
+│   │   ├── models/                  # Pydantic request/response models
+│   │   └── middleware_adapter.py    # Coordinator-to-API bridge
+│   ├── ui/web_ui_server/frontend/   # React + Vite chat UI
 │   ├── agents/
 │   │   ├── brain_regions/           # 5 brain-region agents
 │   │   │   ├── hippocampus_agent/   # Episodic memory
@@ -265,18 +296,27 @@ BMAM/
 │   ├── coordination/
 │   │   ├── brain_coordinator_refactored.py
 │   │   ├── hrm_coordinator_wrapper.py
+│   │   ├── learning_manager.py      # Continuous learning
+│   │   ├── proactive_inquiry.py     # Active questioning
 │   │   └── memory_archive_manager.py
+│   ├── services/
+│   │   ├── voice_service.py         # Voice orchestration
+│   │   ├── voice_config.py          # STT/TTS/VAD config
+│   │   ├── streaming_stt.py         # Real-time speech-to-text
+│   │   └── tts_backends/            # Edge, OpenAI, CosyVoice
 │   ├── config/
 │   │   └── ablation_config.py       # Ablation configurations
 │   └── reasoning/
 │       └── memory_reasoning_chain.py
+├── run_api.py                       # API entry point (port 8100)
+├── Dockerfile                       # Container support
 ├── evaluation/
 │   ├── benchmarks/
 │   │   ├── locomo/
 │   │   ├── longmemeval/
 │   │   ├── prefeval/
 │   │   ├── personamem/
-│   │   └── soul_portability/        # Soul portability test
+│   │   └── soul_portability/
 │   ├── scripts/
 │   │   └── ablation/                # Ablation experiments
 │   └── results/
@@ -313,6 +353,93 @@ result = archive_manager.load_archive(Path("archives/my_memory.bma"))
 - Knowledge graph
 - StoryArc timeline
 - Manifest with checksums
+
+## What's New (v3.0 — March 2026)
+
+### Added
+
+- **FastAPI REST API Middleware** (`src/api/`, `run_api.py`)
+  - Mem0-compatible REST endpoints (memories, search, brain, archives, system)
+  - WebSocket support for real-time text & voice streaming
+  - API key authentication (optional via `BMAM_API_KEY`)
+  - CORS configurable, Docker-ready (port 8100)
+
+- **React Chat UI** (`src/ui/web_ui_server/frontend/`)
+  - OpenAI-style chat interface built with React 19 + Vite + Tailwind
+  - Brain region visualization, memory explorer, conversation history
+  - Voice page with real-time STT/TTS
+  - Proxies to BMAM API at `localhost:8100`
+
+- **Voice Service** (`src/services/voice_service.py`)
+  - 3 TTS backends: Edge TTS (free), OpenAI TTS, CosyVoice
+  - Whisper large-v3 STT with CUDA acceleration
+  - Silero VAD (Voice Activity Detection)
+  - Per-connection voice sessions
+
+- **Learning Manager** (`src/coordination/learning_manager.py`)
+  - Continuous learning loop with retrieval history tracking
+  - Plasticity management and routing weight optimization
+
+- **Proactive Inquiry** (`src/coordination/proactive_inquiry.py`)
+  - Contradiction detection, knowledge gap identification
+  - ACC-inspired conflict monitoring with confidence thresholds
+
+- **Docker Support** (`Dockerfile`)
+  - Python 3.11-slim, port 8100, health check ready
+
+### Removed
+
+- Legacy Voice Anime UI (Live2D, static HTML/CSS/JS, old WebSocket backend)
+
+### Running the System
+
+```bash
+# 1. Start API backend
+cd BMAM && .venv/bin/python run_api.py   # http://localhost:8100
+
+# 2. Start React frontend
+cd src/ui/web_ui_server/frontend && npm run dev  # http://localhost:5173
+```
+
+---
+
+## Known Issues
+
+| # | Issue | Severity | Detail |
+|---|-------|----------|--------|
+| 1 | **PersonaMem accuracy low** | High | 48.9% — multi-brain coordination runs after reasoning, missing temporal lobe + amygdala context |
+| 2 | **Emotion congruency disabled** | High | `src/brain/emotion_modulator.py` — emotion-aware retrieval not functional |
+| 3 | **Prefrontal routing empty** | High | `src/agents/brain_regions/prefrontal_agent/` — query routing logic is placeholder |
+| 4 | **HRM coordination timing** | Medium | Multi-brain-region fusion happens post-reasoning instead of pre-reasoning |
+| 5 | **Hardcoded model names/thresholds** | Medium | 100+ hardcoded values scattered across codebase |
+| 6 | **KG unification incomplete** | Medium | Mixed usage of `LightweightKnowledgeGraph` vs `SimpleKnowledgeGraph` |
+
+## TODO / Optimization Roadmap
+
+### High Priority
+
+- [ ] **Fix HRM coordination timing** — move multi-brain fusion before reasoning to improve PersonaMem/PrefEval
+- [ ] **Enable emotion congruency** — wire emotion modulator into retrieval pipeline
+- [ ] **Implement prefrontal routing** — replace placeholder with real query routing logic
+- [ ] **Improve PersonaMem accuracy** — target ≥55% through better user preference extraction
+
+### Medium Priority
+
+- [ ] **Extract hardcoded values to config** — model names, thresholds, paths → centralized config
+- [ ] **Unify Knowledge Graph** — standardize on single KG implementation
+- [ ] **Complete Learning Manager** — implement `reflect()` and `suggest()` methods
+- [ ] **Integrate Proactive Inquiry** — wire into conversation pipeline
+- [ ] **Add API tests** — WebSocket protocol, auth enforcement, voice session lifecycle
+
+### Low Priority
+
+- [ ] **Implement Remote Brain Service** — `download_file()` / `upload_file()` stubs
+- [ ] **Wikidata integration** — real search in `data_sources.py`
+- [ ] **Frontend unit tests** — React component testing
+- [ ] **Theory of Mind redesign** — improve intent understanding (noted in coordinator)
+- [ ] **Ablation enforcement** — ensure ablation configs are properly enforced in code path
+
+---
 
 ## Troubleshooting
 
@@ -353,5 +480,5 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ---
 
-**Version**: 2.1
-**Last Updated**: January 2026
+**Version**: 3.0
+**Last Updated**: March 2026

@@ -310,6 +310,9 @@ async def test_questions(coord, questions, client, question_type=None, user_ids:
 
     print(f"测试 {len(questions)} 题...")
 
+    from src.diagnostics.pipeline_tracer import get_tracer
+    _tracer = get_tracer()
+
     for i, q in enumerate(questions, 1):
         qtext = q['user_question_or_message']
         gold = q['correct_answer']
@@ -318,6 +321,8 @@ async def test_questions(coord, questions, client, question_type=None, user_ids:
 
         # 构建带选项的问题 - 系统应自动检索 persona 记忆
         full_question = f"{qtext}\n\nOptions:\n{options}\n\nPlease select the best answer (a, b, c, or d)."
+
+        await _tracer.async_start_query(qtext, query_type=qtype)
 
         # 🔥 2025-12-27: 使用问题所属的用户ID进行记忆检索
         question_user_id = q.get('shared_context_id')
@@ -336,6 +341,8 @@ async def test_questions(coord, questions, client, question_type=None, user_ids:
             ok = await llm_judge_choice(client, qtext, options, gold, gen)
         else:
             ok = gold.lower() in gen.lower() or (extracted and gold.lower() == extracted.lower())
+
+        await _tracer.async_end_query(answer=gen, correct=ok, expected_answer=gold)
 
         if ok:
             correct += 1
@@ -491,6 +498,12 @@ async def main():
         }, f, indent=2, ensure_ascii=False)
 
     print(f"\n结果已保存到: {RESULTS_DIR / f'result_{ts}.json'}")
+
+    # 🔥 Pipeline trace report
+    from src.diagnostics.pipeline_tracer import get_tracer
+    tracer = get_tracer()
+    tracer.print_report()
+    tracer.save_report(str(RESULTS_DIR / f'pipeline_trace_{ts}.json'))
 
 
 if __name__ == '__main__':

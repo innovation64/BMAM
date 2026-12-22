@@ -1,0 +1,28 @@
+services:
+  bmam:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bmam/private-alpha:latest
+    env_file:
+      - .env
+    environment:
+      BMAM_API_HOST: 0.0.0.0
+      BMAM_API_PORT: 8100
+      BMAM_API_DEBUG: "false"
+      BMAM2_RETRIEVAL_TRACE: ""
+      BMAM2_PIN_EMBEDDING_CACHE: ""
+      BMAM2_PLASTICITY_STRICT: ""
+    ports:
+      - "8100:8100"
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

@@ -869,12 +869,31 @@ Output JSON:
         }
 
 
-# 全局单例
-_tom_agent: Optional[TheoryOfMindAgent] = None
+# One agent per tenant scope. The mental-model table records what each person wants/fears/believes;
+# a single process-wide table would let one scope's people (e.g. the owner's private worries) surface
+# in another scope's retrieval (memory_retrieval ToM augmentation). Same fix as the KV key index.
+_tom_agents: Dict[str, TheoryOfMindAgent] = {}
+
+
+def _current_scope() -> Optional[str]:
+    try:
+        from src.api.tenant_scope import current_scope_id
+        return current_scope_id()
+    except Exception:
+        return None
+
 
 def get_theory_of_mind_agent() -> TheoryOfMindAgent:
-    """获取 Theory of Mind Agent 单例"""
-    global _tom_agent
-    if _tom_agent is None:
-        _tom_agent = TheoryOfMindAgent()
-    return _tom_agent
+    """Theory of Mind agent for the current scope (legacy single agent when no scope is set)."""
+    scope = _current_scope() or ""
+    agent = _tom_agents.get(scope)
+    if agent is None:
+        agent = TheoryOfMindAgent()
+        if scope:
+            import os
+            root = Path(os.getenv("BMAM_DATA_ROOT", "data"))
+            agent.state_file = root / scope / "tom_state.json"
+            agent.mental_model_table, agent.known_relationships = {}, {}
+            agent._load_state()
+        _tom_agents[scope] = agent
+    return agent

@@ -248,16 +248,33 @@ class AdaptiveMemoryShapingManager:
                 logger.info(f"   ✅ Consolidation completed for {memory_id[:8]}")
 
                 # 🔥 2025-12-14: 巩固闭环 - 将巩固结果反馈到脑区连接强度
+                # Phase 3.3c-d (Site 3): emit a HEURISTIC
+                # PlasticitySignal targeting RETRIEVER:hybrid via
+                # LearningManager.emit_consolidation_feedback. The
+                # matrix forces band=record_only for HEURISTIC at
+                # any reliability — no global strategy mutation
+                # results from a consolidation cycle. Audit-only.
+                # The legacy direct update_strategy_weight call has
+                # been removed.
                 if result and hasattr(self.coordinator, 'learning_manager'):
                     try:
                         strengthened = result.get('strengthened', False)
                         if strengthened:
                             self.stats.memories_strengthened += 1
                         learning_manager = self.coordinator.learning_manager
-                        if strengthened and learning_manager and hasattr(learning_manager, 'routing_manager'):
-                            # 记忆被强化说明检索策略有效
-                            learning_manager.routing_manager.update_strategy_weight('hybrid', 0.01)
-                            logger.debug(f"   🔄 Consolidation feedback: memory strengthened, +0.01 to hybrid")
+                        if (
+                            strengthened
+                            and learning_manager
+                            and hasattr(
+                                learning_manager,
+                                'emit_consolidation_feedback',
+                            )
+                        ):
+                            learning_manager.emit_consolidation_feedback()
+                            logger.debug(
+                                "   🔄 Consolidation feedback signal "
+                                "emitted (HEURISTIC r=0.3, record-only)"
+                            )
                     except Exception as fe:
                         logger.debug(f"   Consolidation feedback failed: {fe}")
         except Exception as e:
@@ -296,15 +313,31 @@ class AdaptiveMemoryShapingManager:
                 logger.info(f"   ✅ Reflection completed, {insights} insights generated")
 
                 # 🔥 2025-12-14: 反思闭环 - 将insights反馈到策略权重
+                # Phase 3.3c-d (Site 4): emit a HEURISTIC
+                # PlasticitySignal targeting RETRIEVER:hybrid via
+                # LearningManager.emit_reflection_feedback. The
+                # ``insights`` count is captured as evidence for
+                # audit purposes; band=record_only enforced by the
+                # HEURISTIC override (matrix). The legacy direct
+                # update_strategy_weight call has been removed.
                 if insights > 0 and hasattr(self.coordinator, 'learning_manager'):
                     try:
-                        # 反思成功意味着当前策略有效，给正反馈
                         learning_manager = self.coordinator.learning_manager
-                        if learning_manager and hasattr(learning_manager, 'routing_manager'):
-                            # 根据 insights 数量调整反馈强度
-                            feedback_strength = min(0.1, insights * 0.02)  # 每个insight +0.02，最多+0.1
-                            learning_manager.routing_manager.update_strategy_weight('hybrid', feedback_strength)
-                            logger.info(f"   🔄 Reflection feedback applied: +{feedback_strength:.3f} to hybrid strategy")
+                        if (
+                            learning_manager
+                            and hasattr(
+                                learning_manager,
+                                'emit_reflection_feedback',
+                            )
+                        ):
+                            learning_manager.emit_reflection_feedback(
+                                insights=insights,
+                            )
+                            logger.info(
+                                "   🔄 Reflection feedback signal "
+                                "emitted (HEURISTIC r=0.3, "
+                                f"insights={insights}, record-only)"
+                            )
                     except Exception as fe:
                         logger.debug(f"   Reflection feedback failed: {fe}")
         except Exception as e:

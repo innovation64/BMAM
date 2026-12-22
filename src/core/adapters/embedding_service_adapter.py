@@ -10,6 +10,7 @@ from typing import List
 import numpy as np
 import logging
 
+from ..constants import DEFAULT_EMBEDDING_DIMENSION
 from ..interfaces import IEmbeddingService
 
 logger = logging.getLogger(__name__)
@@ -161,10 +162,10 @@ class EmbeddingServiceAdapter(IEmbeddingService):
                 except Exception as e:
                     logger.error(f"Could not infer dimension: {e}")
                     # Default to common dimension
-                    return 1536
+                    return DEFAULT_EMBEDDING_DIMENSION
         except Exception as e:
             logger.error(f"Error getting dimension: {e}")
-            return 1536  # Default OpenAI dimension
+            return DEFAULT_EMBEDDING_DIMENSION
 
     @property
     def legacy_service(self):

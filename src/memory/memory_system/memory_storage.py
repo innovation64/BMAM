@@ -37,7 +37,8 @@ class MemoryStorageMixin:
         emotion_tags: List[str] = None,
         context_tags: List[str] = None,
         metadata: Dict[str, Any] = None,
-        embedding: Any = None  # 🔥 FIX: 接受预计算的 embedding
+        embedding: Any = None,  # 🔥 FIX: 接受预计算的 embedding
+        _skip_index_save: bool = False  # Skip FAISS save for batch operations
     ) -> Optional[str]:
         """
         Store New Memory with Embedding
@@ -112,11 +113,15 @@ class MemoryStorageMixin:
 
             # 2. DB成功后再添加到向量数据库 (FAISS)
             try:
-                faiss_id = self.vector_db.add_vector(memory.id, memory.embedding)
+                user_id = metadata.get('user_id', 'default')
+                faiss_id = self.vector_db.add_vector(
+                    memory.id, memory.embedding, user_id=user_id
+                )
                 memory.embedding_id = str(faiss_id)
 
-                # 3. 持久化向量索引
-                self.vector_db.save_index()
+                # 3. 持久化向量索引 (skip during batch sync for performance)
+                if not _skip_index_save:
+                    self.vector_db.save_index()
 
                 # 4. 验证FAISS映射
                 if memory.id in self.vector_db.reverse_mapping:

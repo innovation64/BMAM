@@ -56,7 +56,10 @@ class EventBoundaryMixin:
             return True, "first_memory"
 
         last_memory = recent_memories[-1]
-        time_gap = (timestamp - last_memory.timestamp).total_seconds() / 3600
+        # memories written before 2026-10-05 may carry an aware timestamp; compare both as naive local time
+        def _naive(t):
+            return t.astimezone().replace(tzinfo=None) if getattr(t, 'tzinfo', None) else t
+        time_gap = (_naive(timestamp) - _naive(last_memory.timestamp)).total_seconds() / 3600
 
         # Absolute time gap
         if time_gap > 6.0:
@@ -66,7 +69,10 @@ class EventBoundaryMixin:
         if speaker and last_memory.speaker and speaker != last_memory.speaker:
             return True, f"speaker_change_{last_memory.speaker}->{speaker}"
 
-        # LLM-based detection
+        # LLM-based detection (skipped when write-path LLM work is deferred: rules only)
+        from src.coordination import deferred_write
+        if deferred_write.enabled():
+            return await FallbackBoundaryDetector(self).detect(content, last_memory, time_gap)
         llm_detector = LLMBoundaryDetector(self)
         is_boundary, reason = await llm_detector.detect(
             content, timestamp, emotion_tags, last_memory, time_gap
@@ -76,4 +82,4 @@ class EventBoundaryMixin:
 
         # Fallback detection
         fallback_detector = FallbackBoundaryDetector(self)
-        return fallback_detector.detect(content, last_memory, time_gap)
+        return await fallback_detector.detect(content, last_memory, time_gap)
